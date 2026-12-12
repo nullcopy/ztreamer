@@ -17,6 +17,7 @@ pub(crate) struct TransparentOverlay {
 
 impl TransparentOverlay {
     /// Only v7 post-quantum transparent inputs and outputs (`pq_vin`, `pq_vout`).
+    #[cfg(test)]
     pub(crate) const PQ_ONLY: Self = Self { legacy: false, pq: true };
 
     /// Returns `true` when neither legacy nor post-quantum transparent data is selected.

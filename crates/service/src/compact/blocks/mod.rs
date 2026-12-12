@@ -22,6 +22,10 @@ use crate::project::{PoolSelection, TransparentOverlay, add_transparent_txs, pro
 
 impl CompactService {
     /// Returns a decoded block, optionally projected to nullifiers.
+    ///
+    /// Full `GetBlock` responses (`nullifiers == false`) overlay legacy transparent inputs and
+    /// outputs (`vin`/`vout`) on demand from the node's full block, and post-quantum transparent
+    /// inputs and outputs (`pqVin`/`pqVout`) when `pq_compact_support` is enabled at or above NU8.
     pub async fn block(
         &self,
         request: proto::BlockId,
@@ -30,36 +34,32 @@ impl CompactService {
         let _permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
         let (record, full) = self.block_as::<ProtobufBlockRecord>(request).await?;
         let block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
-        if !nullifiers && self.pq_compact_active_at(block.height as u32) {
-            let full = match full {
-                Some(full) => full,
-                None => full_block_for(self.backend.as_ref(), &block).await?,
-            };
-            return overlay_transparent(block, full, TransparentOverlay::PQ_ONLY).await;
+        if nullifiers {
+            return Ok(block);
         }
-        Ok(block)
+        let overlay =
+            TransparentOverlay { legacy: true, pq: self.pq_compact_active_at(block.height as u32) };
+        let full = match full {
+            Some(full) => full,
+            None => full_block_for(self.backend.as_ref(), &block).await?,
+        };
+        overlay_transparent(block, full, overlay).await
     }
 
     /// Answers `GetBlock`, or `GetBlockNullifiers` when `nullifiers` is set.
+    ///
+    /// Indexed nullifier requests stay on the encoded compact index fast path without fetching
+    /// full blocks; above-tip requests still fetch from the node.
     pub async fn encoded_block(
         &self,
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<EncodedCompactBlock, Status> {
-        let pre_nu8_height = request.hash.is_empty()
-            && u32::try_from(request.height).is_ok_and(|height| !self.pq_compact_active_at(height));
-        if !nullifiers
-            && self.pq_compact_support
-            && self.nu8_activation_height().is_some()
-            && !pre_nu8_height
-        {
+        if !nullifiers {
             return self.block(request, false).await.map(Into::into);
         }
         let _permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
         let (record, _) = self.block_as::<EncodedBlockRecord>(request).await?;
-        if !nullifiers {
-            return Ok(record.block);
-        }
         PoolSelection::ALL_SHIELDED.project_encoded_block(&record.block, true)
     }
 
