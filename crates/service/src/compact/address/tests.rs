@@ -1,4 +1,9 @@
-use std::{collections::HashSet, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sapling_crypto::Node as SaplingNode;
 use tokio::sync::{mpsc, watch};
@@ -8,9 +13,9 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     block, ironwood, orchard,
     parameters::Network,
-    serialization::ZcashDeserialize as _,
+    serialization::{ZcashDeserialize as _, ZcashSerialize as _},
     subtree::NoteCommitmentSubtreeIndex,
-    transaction::{self, Transaction, UnminedTx},
+    transaction::{self, LockTime, Transaction, UnminedTx},
     transparent,
 };
 use zakura_test::vectors::BLOCK_MAINNET_949496_BYTES;
@@ -37,7 +42,9 @@ fn sample_pq_address(network: &Network) -> TransparentAddress {
     TransparentAddress::pq(network, sample_pq_lock())
 }
 
-#[derive(Clone)]
+type MinedLookup = Result<Option<(Arc<Transaction>, block::Height)>, String>;
+
+#[derive(Clone, Default)]
 struct PqMockBackend {
     pq_enabled: bool,
     /// If `Some`, only format-0 PQ schemes in this set are indexed; others return `Unimplemented`.
@@ -45,6 +52,10 @@ struct PqMockBackend {
     indexed_schemes: Option<HashSet<u8>>,
     utxos: Vec<AddressUtxo>,
     pq_tx: Option<Arc<Transaction>>,
+    history_ids: Option<Vec<transaction::Hash>>,
+    mined_txs: HashMap<transaction::Hash, MinedLookup>,
+    tx_fetches: Arc<Mutex<Vec<transaction::Hash>>>,
+    queried_ranges: Arc<Mutex<Vec<RangeInclusive<block::Height>>>>,
 }
 
 impl PqMockBackend {
@@ -98,6 +109,17 @@ impl StateBackend for PqMockBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
+        self.tx_fetches.lock().unwrap().push(hash);
+        if let Some(entry) = self.mined_txs.get(&hash) {
+            return match entry {
+                Ok(Some((tx, height))) => Ok(Some(MinedTransaction {
+                    transaction: Arc::clone(tx).into(),
+                    height: *height,
+                })),
+                Ok(None) => Ok(None),
+                Err(message) => Err(BackendError::Unavailable(message.clone())),
+            };
+        }
         Ok(self.pq_tx.as_ref().filter(|tx| tx.hash() == hash).map(|tx| MinedTransaction {
             transaction: Arc::clone(tx).into(),
             height: block::Height(50),
@@ -135,9 +157,13 @@ impl StateBackend for PqMockBackend {
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,
-        _heights: RangeInclusive<block::Height>,
+        heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
         self.check_schemes(std::iter::once(&address))?;
+        self.queried_ranges.lock().unwrap().push(heights);
+        if let Some(ids) = &self.history_ids {
+            return Ok(ids.clone());
+        }
         if address.is_pq() {
             Ok(self.pq_tx.iter().map(|tx| tx.hash()).collect())
         } else {
@@ -238,6 +264,7 @@ async fn pq_utxos_balance_and_transactions_work_end_to_end() {
                 height: block::Height(50),
             },
         ],
+        ..Default::default()
     };
     let (service, _dir) = service_with_backend(backend);
 
@@ -318,6 +345,7 @@ async fn pq_addresses_return_unimplemented_across_all_address_rpcs_without_backe
         indexed_schemes: None,
         utxos: Vec::new(),
         pq_tx: None,
+        ..Default::default()
     });
     assert!(!service.lightd_info().pq_transparent_support);
     assert!(!service.lightd_info().pq_compact_support);
@@ -381,6 +409,7 @@ async fn malformed_wrong_network_and_out_of_range_pq_utxos_return_expected_statu
             },
             height: block::Height(50),
         }],
+        ..Default::default()
     });
 
     // Wrong-network, malformed, and retired `tpq1...` PQ addresses fail with InvalidArgument.
@@ -440,6 +469,7 @@ async fn unknown_format_0_scheme_is_served_when_indexed_and_unimplemented_when_n
             },
             height: block::Height(10),
         }],
+        ..Default::default()
     });
     let replies = covered
         .get_address_utxos(Request::new(proto::GetAddressUtxosArg {
@@ -476,6 +506,7 @@ async fn unknown_format_0_scheme_is_served_when_indexed_and_unimplemented_when_n
         indexed_schemes: Some(HashSet::from([1])),
         pq_tx: None,
         utxos: Vec::new(),
+        ..Default::default()
     });
     assert_eq!(
         bonsai_only
@@ -536,6 +567,7 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
         indexed_schemes: None,
         pq_tx: None,
         utxos: Vec::new(),
+        ..Default::default()
     });
 
     for bad in ["not-an-address", pq_test.as_str()] {
@@ -639,6 +671,7 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
             },
             height: block::Height(20),
         }],
+        ..Default::default()
     });
     let server = LocalServer::serve(enabled).await;
     let mut client = Client::connect(server.endpoint.clone()).await.unwrap();
@@ -679,4 +712,201 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
 
     drop(client);
     server.stop().await;
+}
+
+fn synthetic_tx(height: u32) -> Arc<Transaction> {
+    Arc::new(Transaction::V1 {
+        inputs: vec![transparent::Input::Coinbase {
+            height: block::Height(height),
+            data: height.to_le_bytes().to_vec(),
+            sequence: u32::MAX,
+        }],
+        outputs: Vec::new(),
+        lock_time: LockTime::unlocked(),
+    })
+}
+
+fn filter_with_range(
+    address: &str,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> proto::TransparentAddressBlockFilter {
+    proto::TransparentAddressBlockFilter {
+        address: address.to_owned(),
+        range: Some(proto::BlockRange {
+            start: start.map(|height| proto::BlockId { height, hash: Vec::new() }),
+            end: end.map(|height| proto::BlockId { height, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    }
+}
+
+async fn collect_both_history_rpcs(
+    service: &CompactService,
+    filter: proto::TransparentAddressBlockFilter,
+) -> [(&'static str, Vec<Result<proto::RawTransaction, tonic::Status>>); 2] {
+    let mut txs =
+        service.get_taddress_transactions(Request::new(filter.clone())).await.unwrap().into_inner();
+    let mut txs_items = Vec::new();
+    while let Some(item) = txs.next().await {
+        txs_items.push(item);
+    }
+    let mut txids = service.get_taddress_txids(Request::new(filter)).await.unwrap().into_inner();
+    let mut txids_items = Vec::new();
+    while let Some(item) = txids.next().await {
+        txids_items.push(item);
+    }
+    [("GetTaddressTransactions", txs_items), ("GetTaddressTxids", txids_items)]
+}
+
+#[tokio::test]
+async fn taddress_history_deduplicates_txids_in_first_seen_order_before_fetching() {
+    let pq_str = sample_pq_address(&Network::Mainnet).to_string();
+    let tx_a = synthetic_tx(10);
+    let tx_b = synthetic_tx(20);
+    let tx_c = synthetic_tx(30);
+    let tx_fetches = Arc::new(Mutex::new(Vec::new()));
+    let backend = PqMockBackend {
+        pq_enabled: true,
+        history_ids: Some(vec![
+            tx_a.hash(),
+            tx_b.hash(),
+            tx_a.hash(),
+            tx_c.hash(),
+            tx_b.hash(),
+            tx_a.hash(),
+        ]),
+        mined_txs: HashMap::from([
+            (tx_a.hash(), Ok(Some((Arc::clone(&tx_a), block::Height(10))))),
+            (tx_b.hash(), Ok(Some((Arc::clone(&tx_b), block::Height(20))))),
+            (tx_c.hash(), Ok(Some((Arc::clone(&tx_c), block::Height(30))))),
+        ]),
+        tx_fetches: Arc::clone(&tx_fetches),
+        ..Default::default()
+    };
+    let (service, _dir) = service_with_backend(backend);
+    let expected: Vec<proto::RawTransaction> = [(&tx_a, 10), (&tx_b, 20), (&tx_c, 30)]
+        .into_iter()
+        .map(|(tx, height)| proto::RawTransaction {
+            data: tx.zcash_serialize_to_vec().unwrap(),
+            height,
+        })
+        .collect();
+
+    for (method, items) in collect_both_history_rpcs(&service, block_filter(pq_str)).await {
+        let actual: Vec<_> = items.into_iter().map(Result::unwrap).collect();
+        assert_eq!(actual, expected, "{method}");
+    }
+    // Each of the two RPCs fetched each unique txid exactly once in first-seen order.
+    assert_eq!(
+        *tx_fetches.lock().unwrap(),
+        vec![tx_a.hash(), tx_b.hash(), tx_c.hash(), tx_a.hash(), tx_b.hash(), tx_c.hash()]
+    );
+}
+
+#[tokio::test]
+async fn taddress_history_fails_stream_on_moved_height_missing_tx_and_backend_error() {
+    let pq_str = sample_pq_address(&Network::Mainnet).to_string();
+    let tx_ok = synthetic_tx(15);
+    let tx_bad = synthetic_tx(25);
+
+    for (label, outcome) in [
+        ("moved above end", Ok(Some((Arc::clone(&tx_bad), block::Height(25))))),
+        ("moved below start", Ok(Some((Arc::clone(&tx_bad), block::Height(9))))),
+        ("missing tx", Ok(None)),
+        ("backend error", Err("node busy".to_owned())),
+    ] {
+        let backend = PqMockBackend {
+            pq_enabled: true,
+            history_ids: Some(vec![tx_ok.hash(), tx_bad.hash()]),
+            mined_txs: HashMap::from([
+                (tx_ok.hash(), Ok(Some((Arc::clone(&tx_ok), block::Height(15))))),
+                (tx_bad.hash(), outcome),
+            ]),
+            ..Default::default()
+        };
+        let (service, _dir) = service_with_backend(backend);
+
+        for (method, items) in
+            collect_both_history_rpcs(&service, filter_with_range(&pq_str, Some(10), Some(20)))
+                .await
+        {
+            assert_eq!(items.len(), 2, "{label} / {method}");
+            assert_eq!(items[0].as_ref().unwrap().height, 15, "{label} / {method}");
+            assert_eq!(
+                items[1].as_ref().unwrap_err().code(),
+                tonic::Code::Unavailable,
+                "{label} / {method}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn taddress_history_handles_above_tip_defaults_and_reversed_ranges() {
+    let pq_str = sample_pq_address(&Network::Mainnet).to_string();
+    let tip_tx = synthetic_tx(100);
+    let queried_ranges = Arc::new(Mutex::new(Vec::new()));
+    let backend = PqMockBackend {
+        pq_enabled: true,
+        history_ids: Some(vec![tip_tx.hash()]),
+        mined_txs: HashMap::from([(
+            tip_tx.hash(),
+            Ok(Some((Arc::clone(&tip_tx), block::Height(100)))),
+        )]),
+        queried_ranges: Arc::clone(&queried_ranges),
+        ..Default::default()
+    };
+    let (service, _dir) = service_with_backend(backend);
+
+    // Requests entirely above tip (100) must return empty without querying tip transactions.
+    for (start, end) in
+        [(Some(150), Some(200)), (Some(200), Some(150)), (Some(101), None), (Some(101), Some(0))]
+    {
+        queried_ranges.lock().unwrap().clear();
+        for (method, items) in
+            collect_both_history_rpcs(&service, filter_with_range(&pq_str, start, end)).await
+        {
+            assert!(items.is_empty(), "{method} for {start:?}..={end:?}");
+        }
+        assert!(
+            queried_ranges.lock().unwrap().is_empty(),
+            "above-tip range {start:?}..={end:?} must not query backend"
+        );
+    }
+
+    // Supported defaults and ranges intersecting tip (100) still resolve accurately.
+    for (start, end, expected_range, expect_tip_tx) in [
+        (None, None, block::Height(0)..=block::Height(100), true),
+        (Some(0), Some(0), block::Height(0)..=block::Height(100), true),
+        (Some(50), None, block::Height(50)..=block::Height(100), true),
+        (Some(50), Some(0), block::Height(50)..=block::Height(100), true),
+        (Some(50), Some(200), block::Height(50)..=block::Height(100), true),
+        (Some(200), Some(50), block::Height(50)..=block::Height(100), true),
+        (Some(100), Some(100), block::Height(100)..=block::Height(100), true),
+        (Some(80), Some(20), block::Height(20)..=block::Height(80), false),
+        (None, Some(50), block::Height(0)..=block::Height(50), false),
+    ] {
+        queried_ranges.lock().unwrap().clear();
+        for (method, items) in
+            collect_both_history_rpcs(&service, filter_with_range(&pq_str, start, end)).await
+        {
+            if expect_tip_tx {
+                assert_eq!(items.len(), 1, "{method} for {start:?}..={end:?}");
+                assert_eq!(items[0].as_ref().unwrap().height, 100);
+            } else {
+                // Backend returned tip_tx (height 100) outside 20..=80 or 0..=50 -> fails stream.
+                assert_eq!(
+                    items[0].as_ref().unwrap_err().code(),
+                    tonic::Code::Unavailable,
+                    "{method} for {start:?}..={end:?}"
+                );
+            }
+        }
+        assert_eq!(
+            *queried_ranges.lock().unwrap(),
+            vec![expected_range.clone(), expected_range],
+            "resolved range for {start:?}..={end:?}"
+        );
+    }
 }

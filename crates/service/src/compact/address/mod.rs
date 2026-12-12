@@ -1,12 +1,12 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::RangeInclusive};
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tracing::Instrument;
-use zakura_chain::block;
+use zakura_chain::{block, transaction};
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
@@ -38,24 +38,38 @@ impl CompactService {
             ));
         }
         let tip = self.zakura_tip().await?;
-        let mut start = raw_start.map_or(0, |height| height.min(tip));
-        let mut end = raw_end.map_or(tip, |height| height.min(tip));
-        if end == 0 {
-            end = tip;
+        let Some(heights) = resolve_history_range(raw_start, raw_end, tip) else {
+            return Ok(Box::pin(tokio_stream::empty()));
+        };
+        let transactions = deduplicate_txids(
+            self.backend
+                .address_transaction_ids(
+                    address,
+                    block::Height(*heights.start())..=block::Height(*heights.end()),
+                )
+                .await?,
+        );
+        if transactions.is_empty() {
+            return Ok(Box::pin(tokio_stream::empty()));
         }
-        if start > end {
-            std::mem::swap(&mut start, &mut end);
-        }
-        let transactions = self
-            .backend
-            .address_transaction_ids(address, block::Height(start)..=block::Height(end))
-            .await?;
 
+        let allowed_heights = u64::from(*heights.start())..=u64::from(*heights.end());
         let service = self.clone();
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
             for hash in transactions {
                 match service.mined_transaction(hash).await {
+                    Ok(Some(transaction)) if !allowed_heights.contains(&transaction.height) => {
+                        let _ = sender
+                            .send(Err(Status::unavailable(format!(
+                                "transaction height {} fell outside requested range {}..={}; retry from a fresh tip",
+                                transaction.height,
+                                heights.start(),
+                                heights.end(),
+                            ))))
+                            .await;
+                        return;
+                    }
                     Ok(Some(transaction)) => {
                         if sender.send(Ok(transaction)).await.is_err() {
                             return;
@@ -147,6 +161,35 @@ impl CompactService {
             .map(|height| height.0)
             .ok_or_else(|| Status::unavailable("Zakura chain is empty"))
     }
+}
+
+/// Resolves `TransparentAddressBlockFilter.range` against the node `tip`.
+///
+/// An omitted `start` defaults to `0`, and an omitted or zero `end` means through `tip`.
+/// Explicit reversed ranges are normalized and clamped to `tip`. Returns `None` when the
+/// requested range lies entirely above `tip`.
+fn resolve_history_range(
+    raw_start: Option<u32>,
+    raw_end: Option<u32>,
+    tip: u32,
+) -> Option<RangeInclusive<u32>> {
+    match (raw_start, raw_end) {
+        (start, None | Some(0)) => {
+            let start = start.unwrap_or(0);
+            (start <= tip).then_some(start..=tip)
+        }
+        (start, Some(end)) => {
+            let start = start.unwrap_or(0);
+            let (low, high) = if start <= end { (start, end) } else { (end, start) };
+            (low <= tip).then_some(low..=high.min(tip))
+        }
+    }
+}
+
+/// Deduplicates transaction IDs while preserving first-seen chain order.
+fn deduplicate_txids(txids: Vec<transaction::Hash>) -> Vec<transaction::Hash> {
+    let mut seen = HashSet::with_capacity(txids.len());
+    txids.into_iter().filter(|hash| seen.insert(*hash)).collect()
 }
 
 fn utxo_reply(utxo: AddressUtxo) -> Result<proto::GetAddressUtxosReply, Status> {
