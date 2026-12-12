@@ -166,9 +166,18 @@ async fn streams_cross_range_descending_and_fetches_transparent_data() {
     );
     assert!(
         ctx.service
-            .get_block(Request::new(proto::BlockId { height: 1_000, hash: Vec::new() }))
+            .get_block_nullifiers(Request::new(proto::BlockId { height: 1_000, hash: Vec::new() }))
             .await
             .is_ok()
+    );
+    // GetBlock overlays legacy transparent data from the backend, so EmptyChain fails closed.
+    assert_eq!(
+        ctx.service
+            .get_block(Request::new(proto::BlockId { height: 1_000, hash: Vec::new() }))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unavailable
     );
     assert_eq!(
         ctx.service
@@ -768,12 +777,14 @@ fn at_height(height: u32) -> Request<proto::BlockId> {
 async fn block_above_the_tip_comes_from_the_node_as_the_index_serves_it() {
     let (chain, records, trees) = shielded_chain();
     let node = NodeBlocks::default().with_block(Arc::clone(&chain[5]), trees);
-    let ctx = EphemeralService::with_backend(&records[..5], None, node).await;
-    let indexed = EphemeralService::with_records(&records, None).await;
+    let ctx = EphemeralService::with_backend(&records[..5], None, node.clone()).await;
+    let indexed = EphemeralService::with_backend(&records, None, node).await;
 
     let block = ctx.service.get_block(at_height(5)).await.unwrap().into_inner();
     let expected = indexed.service.get_block(at_height(5)).await.unwrap().into_inner();
     assert_eq!(block.to_bytes(), expected.to_bytes());
+    let decoded = block.into_decoded().unwrap();
+    assert!(decoded.vtx.iter().any(|tx| !tx.vin.is_empty() || !tx.vout.is_empty()));
 
     // The node has no block 6. A hash outside the index does not reach the node.
     assert_eq!(
@@ -1093,10 +1104,23 @@ async fn pq_compact_support_serves_on_demand_pq_data_from_nu8_onward() {
 
     let mut chain = Vec::new();
     grow_chain(&mut chain, 5, 0);
+    let tx_h2 = Arc::new(Transaction::V1 {
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint { hash: transaction::Hash([0x21; 32]), index: 0 },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: 20_000_u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        }],
+        lock_time: LockTime::unlocked(),
+    });
     let tx_h3 = make_pq_tx(0x31, 0x32, 30_000, 10_000);
     let tx_h4 = make_pq_tx(0x41, 0x42, 40_000, 15_000);
     let tx_h5 = make_pq_tx(0x51, 0x52, 50_000, 20_000);
     let tx_mempool = make_pq_tx(0x61, 0x62, 60_000, 25_000);
+    chain[2].transactions.push(Arc::clone(&tx_h2));
     chain[3].transactions.push(Arc::clone(&tx_h3));
     chain[4].transactions.push(Arc::clone(&tx_h4));
     chain[5].transactions.push(Arc::clone(&tx_h5));
@@ -1157,64 +1181,120 @@ async fn pq_compact_support_serves_on_demand_pq_data_from_nu8_onward() {
     assert!(enabled.lightd_info().pq_compact_support);
     assert!(!disabled.lightd_info().pq_compact_support);
 
-    // Pre-NU8 GetBlock does not touch backend.block(hash).
-    let pre_nu8 =
-        enabled.get_block(at_height(2)).await.unwrap().into_inner().into_decoded().unwrap();
-    assert!(pre_nu8.vtx.is_empty());
-    assert!(fetched_hashes.lock().unwrap().is_empty());
-
-    // Indexed post-NU8 GetBlock (by height and by hash) overlays pqVin/pqVout on demand.
-    for request in
-        [at_height(3), Request::new(proto::BlockId { height: 0, hash: chain[3].hash().0.to_vec() })]
-    {
-        fetched_hashes.lock().unwrap().clear();
-        let block = enabled.get_block(request).await.unwrap().into_inner().into_decoded().unwrap();
-        assert_eq!(fetched_hashes.lock().unwrap().as_slice(), &[chain[3].hash()]);
-        assert_eq!(block.vtx.len(), 1);
-        assert_eq!(
-            block.vtx[0],
-            proto::CompactTx {
-                index: 1,
-                txid: tx_h3.hash().0.to_vec(),
-                fee: 10_000,
-                pq_vin: vec![proto::CompactTxIn { prevout_txid: vec![0x31; 32], prevout_index: 2 }],
-                pq_vout: vec![proto::CompactPqTxOut {
-                    value: 30_000,
-                    format: 0,
-                    scheme: 1,
-                    commitment: vec![0x32; 32],
-                    index: 1,
-                }],
-                ..Default::default()
-            }
-        );
+    // Pre-NU8 GetBlock (by height and by hash) overlays legacy vin/vout regardless of
+    // pq_compact_support, and never attaches PQ fields.
+    let expected_h2 = proto::CompactTx {
+        index: 1,
+        txid: tx_h2.hash().0.to_vec(),
+        vin: vec![proto::CompactTxIn { prevout_txid: vec![0x21; 32], prevout_index: 0 }],
+        vout: vec![proto::TxOut { value: 20_000, script_pub_key: vec![0x51] }],
+        ..Default::default()
+    };
+    for service in [&enabled, &disabled] {
+        for request in [
+            at_height(2),
+            Request::new(proto::BlockId { height: 0, hash: chain[2].hash().0.to_vec() }),
+        ] {
+            fetched_hashes.lock().unwrap().clear();
+            let block =
+                service.get_block(request).await.unwrap().into_inner().into_decoded().unwrap();
+            assert_eq!(fetched_hashes.lock().unwrap().as_slice(), &[chain[2].hash()]);
+            assert_eq!(block.vtx, vec![expected_h2.clone()]);
+        }
     }
 
-    // Above-tip post-NU8 GetBlock overlays pqVin/pqVout directly from the node block without a
-    // second backend.block(hash) call.
-    fetched_hashes.lock().unwrap().clear();
-    let above_tip =
-        enabled.get_block(at_height(5)).await.unwrap().into_inner().into_decoded().unwrap();
-    assert!(fetched_hashes.lock().unwrap().is_empty());
-    assert_eq!(above_tip.vtx.len(), 1);
-    assert_eq!(above_tip.vtx[0].txid, tx_h5.hash().0.to_vec());
-    assert_eq!(above_tip.vtx[0].fee, 20_000);
-    assert_eq!(above_tip.vtx[0].pq_vout[0].index, 1);
-    assert_eq!(above_tip.vtx[0].pq_vout[0].value, 50_000);
+    // Indexed post-NU8 GetBlock (by height and by hash) overlays both legacy vin/vout and
+    // pqVin/pqVout when enabled, and legacy vin/vout only when disabled.
+    let expected_h3_legacy = proto::CompactTx {
+        index: 1,
+        txid: tx_h3.hash().0.to_vec(),
+        fee: 10_000,
+        vin: vec![proto::CompactTxIn { prevout_txid: vec![0x31 ^ 0xff; 32], prevout_index: 0 }],
+        vout: vec![proto::TxOut { value: 1_000, script_pub_key: vec![0x51] }],
+        ..Default::default()
+    };
+    let expected_h3_with_pq = proto::CompactTx {
+        pq_vin: vec![proto::CompactTxIn { prevout_txid: vec![0x31; 32], prevout_index: 2 }],
+        pq_vout: vec![proto::CompactPqTxOut {
+            value: 30_000,
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x32; 32],
+            index: 1,
+        }],
+        ..expected_h3_legacy.clone()
+    };
+    for (service, expected_tx) in
+        [(&enabled, &expected_h3_with_pq), (&disabled, &expected_h3_legacy)]
+    {
+        for request in [
+            at_height(3),
+            Request::new(proto::BlockId { height: 0, hash: chain[3].hash().0.to_vec() }),
+        ] {
+            fetched_hashes.lock().unwrap().clear();
+            let block =
+                service.get_block(request).await.unwrap().into_inner().into_decoded().unwrap();
+            assert_eq!(fetched_hashes.lock().unwrap().as_slice(), &[chain[3].hash()]);
+            assert_eq!(block.vtx, vec![expected_tx.clone()]);
+        }
+    }
 
-    // GetBlockNullifiers and disabled GetBlock never fetch full blocks or attach PQ data.
+    // Above-tip post-NU8 GetBlock reuses the node block without a second backend.block(hash) call:
+    // enabled includes legacy + PQ; disabled includes legacy only.
+    for (service, expect_pq) in [(&enabled, true), (&disabled, false)] {
+        fetched_hashes.lock().unwrap().clear();
+        let above_tip =
+            service.get_block(at_height(5)).await.unwrap().into_inner().into_decoded().unwrap();
+        assert!(fetched_hashes.lock().unwrap().is_empty());
+        assert_eq!(above_tip.vtx.len(), 1);
+        assert_eq!(above_tip.vtx[0].txid, tx_h5.hash().0.to_vec());
+        assert_eq!(above_tip.vtx[0].fee, 20_000);
+        assert_eq!(
+            above_tip.vtx[0].vin,
+            vec![proto::CompactTxIn { prevout_txid: vec![0x51 ^ 0xff; 32], prevout_index: 0 }]
+        );
+        assert_eq!(
+            above_tip.vtx[0].vout,
+            vec![proto::TxOut { value: 1_000, script_pub_key: vec![0x51] }]
+        );
+        if expect_pq {
+            assert_eq!(above_tip.vtx[0].pq_vin.len(), 1);
+            assert_eq!(above_tip.vtx[0].pq_vout[0].index, 1);
+            assert_eq!(above_tip.vtx[0].pq_vout[0].value, 50_000);
+        } else {
+            assert!(above_tip.vtx[0].pq_vin.is_empty());
+            assert!(above_tip.vtx[0].pq_vout.is_empty());
+        }
+    }
+
+    // GetBlockNullifiers stays on the encoded index fast path (never fetches full blocks for
+    // indexed heights) and omits all transparent and PQ data for indexed and above-tip blocks.
     fetched_hashes.lock().unwrap().clear();
-    let nullifiers_block = enabled
-        .get_block_nullifiers(at_height(3))
+    for service in [&enabled, &disabled] {
+        for height in [2, 3, 5] {
+            let nullifiers_block = service
+                .get_block_nullifiers(at_height(height))
+                .await
+                .unwrap()
+                .into_inner()
+                .into_decoded()
+                .unwrap();
+            assert!(nullifiers_block.vtx.is_empty());
+        }
+    }
+    assert!(fetched_hashes.lock().unwrap().is_empty());
+
+    // Default shielded-only GetBlockRange does not fetch full blocks or attach transparent data.
+    let default_blocks: Vec<proto::CompactBlock> = enabled
+        .get_block_range(Request::new(range(2, 4)))
         .await
         .unwrap()
         .into_inner()
-        .into_decoded()
-        .unwrap();
-    assert!(nullifiers_block.vtx.is_empty());
-    let disabled_block =
-        disabled.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
-    assert!(disabled_block.vtx.is_empty());
+        .map(|block| block.unwrap().into_decoded().unwrap())
+        .collect()
+        .await;
+    assert_eq!(default_blocks.len(), 3);
+    assert!(default_blocks.iter().all(|block| block.vtx.is_empty()));
     assert!(fetched_hashes.lock().unwrap().is_empty());
 
     // Pre-NU8 GetBlockRange with PQ_TRANSPARENT skips full-block fetches completely.
@@ -1308,13 +1388,15 @@ async fn pq_compact_support_serves_on_demand_pq_data_from_nu8_onward() {
     // Sanity check: transaction bytes serialize cleanly (ensuring the test vector is valid wire).
     assert!(!tx_mempool.zcash_serialize_to_vec().unwrap().is_empty());
 
-    // UnaryBlock limit = 1 succeeds on the post-NU8 PQ GetBlock path (no double permit acquire).
-    let single_slot = enabled
-        .clone()
-        .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)));
-    let single_block =
-        single_slot.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
-    assert_eq!(single_block.vtx.len(), 1);
+    // UnaryBlock limit = 1 succeeds on GetBlock for both enabled and disabled (no double permit
+    // acquire).
+    for service in [enabled, disabled] {
+        let single_slot = service
+            .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)));
+        let single_block =
+            single_slot.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
+        assert_eq!(single_block.vtx.len(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -156,17 +156,32 @@ impl StateBackend for EmptyChain {
     }
 }
 
-/// A [`StateBackend`] whose node has full blocks by height that the index may not have, with
-/// the tree state after each of them. It answers every other request as [`EmptyChain`] does.
+/// A [`StateBackend`] whose node serves full blocks by height and hash, with the tree state
+/// after each block. It answers every other request as [`EmptyChain`] does.
 #[derive(Clone, Debug, Default)]
-pub struct NodeBlocks(BTreeMap<block::Height, (BlockHandle, TreeState)>);
+pub struct NodeBlocks {
+    by_height: BTreeMap<block::Height, (BlockHandle, TreeState)>,
+    synthetic: Option<(u32, BlockHandle)>,
+}
 
 impl NodeBlocks {
     /// Adds `block` at its coinbase height, and `trees`, the tree state after it.
     pub fn with_block(mut self, block: Arc<block::Block>, trees: TreeState) -> Self {
         let height = block.coinbase_height().expect("the block has a coinbase height");
-        self.0.insert(height, (block.into(), trees));
+        self.by_height.insert(height, (block.into(), trees));
         self
+    }
+
+    /// Serves an empty-transparent stand-in block (the height-1 block from
+    /// [`ztreamer_chain::test_utils::grow_chain`], whose coinbase carries no outputs and supplies
+    /// no transparent entries) by synthetic [`ztreamer_chain::test_utils::hash`] for every height
+    /// in `0..count`, for fixtures backed by synthetic records such as
+    /// [`ztreamer_chain::test_utils::mixed_records`].
+    pub fn synthetic(count: u32) -> Self {
+        let mut chain = Vec::new();
+        ztreamer_chain::test_utils::grow_chain(&mut chain, 1, 0);
+        let block = BlockHandle::from(Arc::new(chain.pop().expect("height-1 synthetic block")));
+        Self { by_height: BTreeMap::new(), synthetic: Some((count, block)) }
     }
 }
 
@@ -181,14 +196,23 @@ impl StateBackend for NodeBlocks {
     }
 
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
-        EmptyChain.block(hash).await
+        if let Some((block, _)) = self.by_height.values().find(|(block, _)| block.hash() == hash) {
+            return Ok(Some(block.clone()));
+        }
+        if let Some((count, block)) = &self.synthetic {
+            let height = u32::from_be_bytes(hash.0[..4].try_into().expect("4-byte prefix"));
+            if height < *count && hash == ztreamer_chain::test_utils::hash(height) {
+                return Ok(Some(block.clone()));
+            }
+        }
+        Ok(None)
     }
 
     async fn block_at_height(
         &self,
         height: block::Height,
     ) -> Result<Option<BlockHandle>, BackendError> {
-        Ok(self.0.get(&height).map(|(block, _)| block.clone()))
+        Ok(self.by_height.get(&height).map(|(block, _)| block.clone()))
     }
 
     async fn transaction(
@@ -199,7 +223,7 @@ impl StateBackend for NodeBlocks {
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
-        let trees = self.0.values().find(|(block, _)| block.hash() == hash);
+        let trees = self.by_height.values().find(|(block, _)| block.hash() == hash);
         Ok(trees.map(|(_, trees)| trees.clone()).unwrap_or_default())
     }
 
@@ -339,7 +363,12 @@ impl Fixture {
     pub async fn new() -> Self {
         let records = ztreamer_chain::test_utils::mixed_records(2_210);
         let EphemeralService { service, follower, state, dir, .. } =
-            EphemeralService::with_records(&records[..2_200], Some(1_999)).await;
+            EphemeralService::with_backend(
+                &records[..2_200],
+                Some(1_999),
+                NodeBlocks::synthetic(2_210),
+            )
+            .await;
         follower.publish_head(state, records[2_200..].to_vec()).unwrap();
         Self { service, _follower: follower, _dir: dir }
     }

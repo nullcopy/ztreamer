@@ -13,7 +13,7 @@ use ztreamer_protocol::{
     replicate::{replicator_client::ReplicatorClient, replicator_server::ReplicatorServer},
     wire::compact_tx_streamer_server::CompactTxStreamerServer,
 };
-use ztreamer_service::{CompactService, test_utils::EmptyChain};
+use ztreamer_service::{CompactService, test_utils::NodeBlocks};
 use ztreamer_snapshot::manifest_entry::{Frontiers, ManifestEntry as Entry};
 
 use crate::test_utils::index_with_rows;
@@ -71,7 +71,7 @@ impl Fixture {
             Arc::clone(&self.index),
             self.snapshots.subscribe(),
             "main",
-            EmptyChain,
+            NodeBlocks::synthetic(5_010),
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());

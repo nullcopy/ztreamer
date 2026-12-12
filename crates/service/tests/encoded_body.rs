@@ -244,7 +244,9 @@ async fn fast_path_enforces_max_encoding_message_size_over_grpc() {
 
 #[tokio::test]
 async fn fast_path_falls_back_for_transparent_pool_requests() {
-    let server = support::LocalServer::start().await;
+    let records = ztreamer_chain::test_utils::mixed_records(6);
+    let ctx = support::EphemeralService::with_records(&records, None).await;
+    let server = support::LocalServer::serve(ctx.service.clone()).await;
     let channel = Endpoint::from_shared(server.endpoint.clone())
         .unwrap()
         .initial_stream_window_size(65_535)

@@ -138,7 +138,7 @@ This command writes the sealed ranges of an index as a snapshot. The remote mode
 
 ztreamerd implements all `lightwallet-protocol` methods, with these differences:
 
-- `GetBlock` does not send legacy transparent data (`vin`/`vout`). Current wallets do not use it. With `--pq-compact-support`, `GetBlock`, `GetBlockRange`, and `GetMempoolTx` serve post-quantum transparent data (`pqVin`/`pqVout`) on demand from the node without building a separate index, and `GetLightdInfo` reports `pqCompactSupport = true`.
+- `GetBlock` overlays legacy transparent data (`vin`/`vout`) on demand from the node without storing it in the compact index, so each indexed `GetBlock` call performs one full-block node read. With `--pq-compact-support`, `GetBlock` (from NU8 onward), `GetBlockRange`, and `GetMempoolTx` also serve post-quantum transparent data (`pqVin`/`pqVout`) on demand from the node, and `GetLightdInfo` reports `pqCompactSupport = true`. Use `GetBlockRange` with shielded `poolTypes` for index-only reads.
 - `GetBlockRange` accepts transparent and (with `--pq-compact-support`) post-quantum transparent filters, but these requests do not use the index. Do not use ztreamerd for transparent scans.
 - `GetTaddressBalanceStream` accepts up to 10,000 messages per request.
   Repeated addresses count toward the limit. Each address contributes to the balance once.
