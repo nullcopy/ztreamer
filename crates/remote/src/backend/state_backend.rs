@@ -48,6 +48,10 @@ impl StateBackend for RemoteBackend {
         self.pq_address_index
     }
 
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        require_address_index(self.pq_address_index, std::iter::once(address))
+    }
+
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
         Ok(Some(self.node.get_block_count().await.map_err(NodeCallError)?))
     }

@@ -93,6 +93,27 @@ pub trait StateBackend: Send + Sync + 'static {
         false
     }
 
+    /// Validates that this backend's transparent address index covers `address`.
+    ///
+    /// Legacy transparent addresses are always accepted. For [`TransparentAddress::Pq`], returns
+    /// [`BackendError::Unimplemented`] when PQ transparent support is disabled or when the
+    /// address's format and scheme are not indexed by this backend.
+    ///
+    /// # Implementation guide
+    ///
+    /// Backends that override [`Self::supports_pq_transparent`] to return `true` should override
+    /// this method whenever they index only a subset of format-0 PQ schemes, so callers can
+    /// reject unindexed schemes without querying the index (for example on history ranges above
+    /// the chain tip).
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        if address.is_pq() && !self.supports_pq_transparent() {
+            return Err(BackendError::Unimplemented(
+                "post-quantum transparent addresses are not supported by this backend".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Ids of the transactions that touch `address` within the height range, in chain order.
     async fn address_transaction_ids(
         &self,

@@ -625,6 +625,12 @@ async fn unrecognized_format_0_scheme_returns_unimplemented_without_rpc() {
     assert!(backend.supports_pq_transparent());
     let after_connect = mock.seen().len();
 
+    let bonsai = TransparentAddress::pq(&backend.network(), PqLock::new(0, 1, [0x11; 32]).unwrap());
+    assert!(backend.check_transparent_address(&bonsai).is_ok());
+    assert!(matches!(
+        backend.check_transparent_address(&unknown_scheme).unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
     assert!(matches!(
         backend
             .address_transaction_ids(unknown_scheme, block::Height(1)..=block::Height(5))

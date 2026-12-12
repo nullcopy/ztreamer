@@ -314,12 +314,43 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
         expected_mixed_utxos
     );
 
-    // Unrecognized format-0 PQ schemes are not indexed by Zakura and must return Unimplemented.
+    // Unrecognized format-0 PQ schemes are not indexed by Zakura and must return Unimplemented,
+    // including on history RPCs whose range lies entirely above the chain tip.
     let unknown_scheme = TransparentAddress::pq(&network, PqLock::new(0, 2, [0xee; 32]).unwrap());
+    assert!(matches!(
+        backend.check_transparent_address(&unknown_scheme).unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
     assert!(matches!(
         backend.address_transaction_ids(unknown_scheme, Height(0)..=Height(3)).await.unwrap_err(),
         BackendError::Unimplemented(_)
     ));
+    let above_tip_unknown = proto::TransparentAddressBlockFilter {
+        address: unknown_scheme.to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: 4, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: 10, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+    assert_eq!(
+        ctx.service
+            .get_taddress_transactions(tonic::Request::new(above_tip_unknown.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        ctx.service
+            .get_taddress_txids(tonic::Request::new(above_tip_unknown))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
     assert!(matches!(
         backend.address_balance(HashSet::from([unknown_scheme])).await.unwrap_err(),
         BackendError::Unimplemented(_)

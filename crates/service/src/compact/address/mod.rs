@@ -32,11 +32,7 @@ impl CompactService {
         };
         let raw_start = endpoint(range.start)?;
         let raw_end = endpoint(range.end)?;
-        if address.is_pq() && !self.backend.supports_pq_transparent() {
-            return Err(Status::unimplemented(
-                "post-quantum transparent addresses are not supported by this backend",
-            ));
-        }
+        self.backend.check_transparent_address(&address)?;
         let tip = self.zakura_tip().await?;
         let Some(heights) = resolve_history_range(raw_start, raw_end, tip) else {
             return Ok(Box::pin(tokio_stream::empty()));

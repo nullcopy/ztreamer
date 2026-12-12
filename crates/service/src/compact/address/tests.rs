@@ -90,6 +90,15 @@ impl StateBackend for PqMockBackend {
         self.pq_enabled
     }
 
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        if address.is_pq() && !self.pq_enabled {
+            return Err(BackendError::Unimplemented(
+                "post-quantum transparent addresses are not supported by this backend".into(),
+            ));
+        }
+        self.check_schemes(std::iter::once(address))
+    }
+
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
         Ok(Some(block::Height(100)))
     }
@@ -909,4 +918,103 @@ async fn taddress_history_handles_above_tip_defaults_and_reversed_ranges() {
             "resolved range for {start:?}..={end:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn taddress_history_above_tip_checks_pq_scheme_support_after_request_validation() {
+    let scheme2_str =
+        TransparentAddress::pq(&Network::Mainnet, PqLock::new(0, 2, [0x42; 32]).unwrap())
+            .to_string();
+    let tip_tx = synthetic_tx(100);
+
+    // Backend that does not index scheme 2 must return Unimplemented on both history RPCs even
+    // when the requested range lies entirely above tip, without querying the index.
+    let unindexed_ranges = Arc::new(Mutex::new(Vec::new()));
+    let (unindexed, _dir1) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: Some(HashSet::from([1])),
+        history_ids: Some(vec![tip_tx.hash()]),
+        mined_txs: HashMap::from([(
+            tip_tx.hash(),
+            Ok(Some((Arc::clone(&tip_tx), block::Height(100)))),
+        )]),
+        queried_ranges: Arc::clone(&unindexed_ranges),
+        ..Default::default()
+    });
+    for (start, end) in
+        [(Some(150), Some(200)), (Some(200), Some(150)), (Some(101), None), (Some(101), Some(0))]
+    {
+        let filter = filter_with_range(&scheme2_str, start, end);
+        assert_eq!(
+            unindexed
+                .get_taddress_transactions(Request::new(filter.clone()))
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::Unimplemented,
+            "GetTaddressTransactions {start:?}..={end:?}"
+        );
+        assert_eq!(
+            unindexed.get_taddress_txids(Request::new(filter)).await.err().unwrap().code(),
+            tonic::Code::Unimplemented,
+            "GetTaddressTxids {start:?}..={end:?}"
+        );
+    }
+    assert!(unindexed_ranges.lock().unwrap().is_empty());
+
+    // Request validation still takes precedence over Unimplemented above tip.
+    let bad_height_filter = filter_with_range(&scheme2_str, Some(u64::from(u32::MAX) + 1), None);
+    assert_eq!(
+        unindexed
+            .get_taddress_transactions(Request::new(bad_height_filter.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        unindexed.get_taddress_txids(Request::new(bad_height_filter)).await.err().unwrap().code(),
+        tonic::Code::InvalidArgument
+    );
+    let bad_addr_filter = filter_with_range("not-an-address", Some(150), Some(200));
+    assert_eq!(
+        unindexed
+            .get_taddress_transactions(Request::new(bad_addr_filter.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        unindexed.get_taddress_txids(Request::new(bad_addr_filter)).await.err().unwrap().code(),
+        tonic::Code::InvalidArgument
+    );
+
+    // Backend that indexes scheme 2 returns an empty stream above tip on both RPCs without
+    // querying tip transactions.
+    let indexed_ranges = Arc::new(Mutex::new(Vec::new()));
+    let (indexed, _dir2) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: Some(HashSet::from([1, 2])),
+        history_ids: Some(vec![tip_tx.hash()]),
+        mined_txs: HashMap::from([(
+            tip_tx.hash(),
+            Ok(Some((Arc::clone(&tip_tx), block::Height(100)))),
+        )]),
+        queried_ranges: Arc::clone(&indexed_ranges),
+        ..Default::default()
+    });
+    for (start, end) in
+        [(Some(150), Some(200)), (Some(200), Some(150)), (Some(101), None), (Some(101), Some(0))]
+    {
+        for (method, items) in
+            collect_both_history_rpcs(&indexed, filter_with_range(&scheme2_str, start, end)).await
+        {
+            assert!(items.is_empty(), "{method} {start:?}..={end:?}");
+        }
+    }
+    assert!(indexed_ranges.lock().unwrap().is_empty());
 }

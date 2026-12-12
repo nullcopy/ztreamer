@@ -258,6 +258,16 @@ impl StateBackend for InProcessBackend {
         self.pq_transparent
     }
 
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        let Some(lock) = address.pq_lock() else {
+            return Ok(());
+        };
+        if !self.supports_pq_transparent() {
+            return Err(pq::pq_unimplemented());
+        }
+        pq::to_zakura_lock(lock).map(|_| ())
+    }
+
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,
