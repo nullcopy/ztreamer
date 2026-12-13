@@ -315,6 +315,7 @@ mod tests {
                 metrics_listen: free_addr(),
                 ping_very_insecure: false,
                 limits: GrpcLimits::default(),
+                caches: crate::CacheConfig::default(),
                 readiness: ReadinessConfig::default(),
             },
             mode: Mode::Embedded { zakura_config: None },

@@ -158,6 +158,7 @@ impl Launcher {
         )
         .with_ping_enabled(self.config.servers.ping_very_insecure)
         .with_work_limits(self.config.servers.limits.work)
+        .with_cache_config(self.config.servers.caches)
         .with_node_version(version);
         let caught_up = CaughtUp { follower, compact, head };
         Ok(if caught_up.reconcile(stage).await?.is_break() {

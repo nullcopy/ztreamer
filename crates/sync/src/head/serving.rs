@@ -11,6 +11,8 @@ use ztreamer_index::index::{BlockId, IndexState};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServingSnapshot {
     pub generation: u64,
+    /// Monotonic counter incremented whenever deep reorg recovery runs.
+    pub deep_reorg_epoch: u64,
     pub durable_tip: Option<BlockId>,
     pub visible_tip: Option<BlockId>,
     pub volatile_head: Arc<[CompactBlockRecord]>,
@@ -24,6 +26,7 @@ impl From<IndexState> for ServingSnapshot {
     fn from(state: IndexState) -> Self {
         Self {
             generation: state.generation(),
+            deep_reorg_epoch: 0,
             durable_tip: state.durable_tip(),
             visible_tip: state.durable_tip(),
             volatile_head: Arc::default(),
@@ -72,6 +75,7 @@ impl ServingSnapshot {
     pub(crate) fn with_head(
         state: IndexState,
         volatile_head: Vec<CompactBlockRecord>,
+        deep_reorg_epoch: u64,
     ) -> Result<Self, SnapshotError> {
         let mut expected_height = state.durable_tip().map_or(0, |tip| tip.height.saturating_add(1));
         let mut previous_hash = state.durable_tip().map(|tip| tip.hash);
@@ -90,6 +94,7 @@ impl ServingSnapshot {
             .or(state.durable_tip());
         Ok(Self {
             generation: state.generation(),
+            deep_reorg_epoch,
             durable_tip: state.durable_tip(),
             visible_tip,
             volatile_head: volatile_head.into(),

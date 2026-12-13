@@ -5305,6 +5305,7 @@ dependencies = [
  "criterion",
  "futures-util",
  "hex",
+ "lru",
  "metrics",
  "metrics-util",
  "prost",

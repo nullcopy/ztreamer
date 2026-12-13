@@ -13,8 +13,8 @@ use ed25519_zebra::VerificationKey;
 use eyre::{Result, eyre};
 use hex::FromHex as _;
 use ztreamer_daemon::{
-    DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, RemoteConfig, ReplicaSource,
-    ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, WorkLimits, run_daemon,
+    CacheConfig, DaemonConfig, GrpcLimits, IndexConfig, Mode, ReadinessConfig, RemoteConfig,
+    ReplicaSource, ServerConfig, SyncConfig, TelemetryConfig, TlsFiles, WorkLimits, run_daemon,
 };
 use ztreamer_remote::NodeUrl;
 use ztreamer_sync::pipeline::PipelineConfig;
@@ -115,6 +115,10 @@ struct DaemonArgs {
     /// limit. lightwalletd defaults it to 200.
     #[arg(long, default_value_t = WorkLimits::DEFAULT_RANGES.get())]
     max_concurrent_blockrange: usize,
+
+    /// Maximum entries in the in-memory GetTreeState / GetLatestTreeState cache. 0 disables it.
+    #[arg(long, default_value_t = CacheConfig::default().tree_state_entries)]
+    tree_state_cache_entries: usize,
 
     /// Prometheus metrics listener.
     #[arg(long, default_value = "127.0.0.1:9999")]
@@ -217,6 +221,7 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
                 work: WorkLimits::default()
                     .with_ranges(NonZeroUsize::new(args.max_concurrent_blockrange)),
             },
+            caches: CacheConfig::default().with_tree_state_entries(args.tree_state_cache_entries),
             readiness: ReadinessConfig {
                 max_tip_age: (args.max_tip_age > 0).then(|| Duration::from_secs(args.max_tip_age)),
             },
@@ -450,5 +455,19 @@ mod tests {
         let peer = parse(&two[2..]).unwrap().replicate_from.unwrap();
         assert_eq!(peer.to_string(), "peer:9068");
         assert_eq!(peer, ReplicaSource::Peer("http://peer:9068".parse().unwrap()));
+    }
+
+    #[test]
+    fn tree_state_cache_flag_defaults_overrides_and_zero_disables() {
+        let caches = |flags: &[&str]| {
+            let args = Cli::parse_from(["ztreamerd"].iter().chain(flags)).daemon;
+            DaemonConfig::try_from(args).unwrap().servers.caches
+        };
+        assert_eq!(caches(&[]), CacheConfig::default());
+        assert_eq!(caches(&["--tree-state-cache-entries", "0"]), CacheConfig::disabled());
+        assert_eq!(
+            caches(&["--tree-state-cache-entries", "64"]),
+            CacheConfig::default().with_tree_state_entries(64)
+        );
     }
 }
