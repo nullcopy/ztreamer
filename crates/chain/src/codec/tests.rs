@@ -243,6 +243,53 @@ fn tree_sizes_total_sums_the_pools_without_overflow() {
     assert!(sizes.follows(TreeSizes { ironwood: 1, ..TreeSizes::default() }));
 }
 
+#[test]
+fn record_tree_meta_decodes_header_time_and_tree_sizes_without_transactions() {
+    let record = CompactBlockRecord {
+        height: 42,
+        hash: hash(42),
+        previous_hash: hash(41),
+        time: 1_700_000_042,
+        transactions: vec![CompactTransaction {
+            index: 1,
+            txid: transaction::Hash([7; 32]),
+            fee: 10_000,
+            sapling_spends: vec![[1; 32]],
+            sapling_outputs: vec![CompactSaplingOutput {
+                cmu: [2; 32],
+                ephemeral_key: [3; 32],
+                ciphertext: [4; 52],
+            }],
+            orchard_actions: vec![action(5)],
+            ironwood_actions: vec![],
+        }],
+        end_tree_sizes: TreeSizes { sapling: 101, orchard: 202, ironwood: 3 },
+    };
+    let encoded = record.encode().unwrap();
+    let decoded = RecordTreeMeta::decode(&encoded).unwrap();
+    assert_eq!(decoded, RecordTreeMeta::from_record(&record));
+    assert_eq!(decoded.height, 42);
+    assert_eq!(decoded.hash, hash(42));
+    assert_eq!(decoded.previous_hash, hash(41));
+    assert_eq!(decoded.time, 1_700_000_042);
+    assert_eq!(decoded.end_tree_sizes, record.end_tree_sizes);
+
+    let mut proto_block = record.to_proto();
+    proto_block.chain_metadata = None;
+    let payload = proto_block.encode_to_vec();
+    let mut missing_meta = encoded[..PROTOBUF_ENVELOPE_BYTES - size_of::<u32>()].to_vec();
+    missing_meta.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    missing_meta.extend_from_slice(&payload);
+    assert_eq!(RecordTreeMeta::decode(&missing_meta), Err(CodecError::InvalidRecord));
+
+    // Envelope mismatches in height, hash, or prev_hash must be rejected.
+    for mutating in [1usize, 5, 37] {
+        let mut bad = encoded.clone();
+        bad[mutating] ^= 1;
+        assert_eq!(RecordTreeMeta::decode(&bad), Err(CodecError::InvalidRecord), "byte {mutating}");
+    }
+}
+
 fn action(byte: u8) -> CompactShieldedAction {
     CompactShieldedAction {
         nullifier: [byte; 32],

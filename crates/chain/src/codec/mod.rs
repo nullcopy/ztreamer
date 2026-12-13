@@ -77,6 +77,81 @@ impl StoredBlock for RecordHeader {
     }
 }
 
+/// The header, timestamp, and ending note commitment tree sizes of a stored block record,
+/// decoded without allocating or parsing the compact transaction list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordTreeMeta {
+    /// Block height verified against both the record envelope and protobuf payload.
+    pub height: u32,
+    /// Block hash verified against both the record envelope and protobuf payload.
+    pub hash: block::Hash,
+    /// Parent block hash verified against both the record envelope and protobuf payload.
+    pub previous_hash: block::Hash,
+    /// Block header timestamp in seconds since the Unix epoch.
+    pub time: u32,
+    /// Cumulative note commitment counts at the end of this block.
+    pub end_tree_sizes: TreeSizes,
+}
+
+#[derive(prost::Message)]
+struct CompactBlockTreeMeta {
+    #[prost(uint64, tag = "2")]
+    height: u64,
+    #[prost(bytes = "vec", tag = "3")]
+    hash: Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    prev_hash: Vec<u8>,
+    #[prost(uint32, tag = "5")]
+    time: u32,
+    #[prost(message, optional, tag = "8")]
+    chain_metadata: Option<proto::ChainMetadata>,
+}
+
+impl StoredBlock for RecordTreeMeta {
+    fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        let meta = CompactBlockTreeMeta::decode(payload).map_err(|_| CodecError::InvalidRecord)?;
+        if meta.height != u64::from(height)
+            || meta.hash.as_slice() != hash.0
+            || meta.prev_hash.as_slice() != previous_hash.0
+        {
+            return Err(CodecError::InvalidRecord);
+        }
+        let trees = meta.chain_metadata.ok_or(CodecError::InvalidRecord)?;
+        Ok(Self {
+            height,
+            hash,
+            previous_hash,
+            time: meta.time,
+            end_tree_sizes: TreeSizes {
+                sapling: trees.sapling_commitment_tree_size,
+                orchard: trees.orchard_commitment_tree_size,
+                ironwood: trees.ironwood_commitment_tree_size,
+            },
+        })
+    }
+
+    fn from_record(record: &CompactBlockRecord) -> Self {
+        Self {
+            height: record.height,
+            hash: record.hash,
+            previous_hash: record.previous_hash,
+            time: record.time,
+            end_tree_sizes: record.end_tree_sizes,
+        }
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+    fn hash(&self) -> block::Hash {
+        self.hash
+    }
+    fn previous_hash(&self) -> block::Hash {
+        self.previous_hash
+    }
+}
+
 /// Metadata for continuity checks plus a response ready for Prost/Tonic to copy.
 #[derive(Debug)]
 pub struct EncodedBlockRecord {

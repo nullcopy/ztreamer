@@ -21,10 +21,12 @@ use ztreamer_sync::head::ServingSnapshot;
 
 mod address;
 mod blocks;
+mod cache;
 mod mempool;
 mod tree;
 pub(crate) mod work_limit;
 
+pub use cache::{CacheConfig, DEFAULT_TREE_STATE_CACHE_ENTRIES};
 pub use work_limit::{
     DEFAULT_MAX_CONCURRENT_ADDRESS, DEFAULT_MAX_CONCURRENT_MEMPOOL,
     DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS, DEFAULT_MAX_CONCURRENT_RANGES,
@@ -34,6 +36,7 @@ pub use work_limit::{
 };
 
 use self::{
+    cache::TreeStateCache,
     mempool::MempoolCache,
     tree::SubtreeRootCache,
     work_limit::{WorkClass, WorkLimit, WorkLimiters},
@@ -59,6 +62,7 @@ pub struct CompactService {
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
+    tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
     mempool: Arc<MempoolCache>,
     ping_enabled: bool,
@@ -85,6 +89,7 @@ impl CompactService {
         let chain_name = chain_name.into();
         let backend: Arc<dyn StateBackend> = Arc::new(backend);
         let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend)));
+        let caches = CacheConfig::default();
         Self {
             index,
             snapshots,
@@ -92,10 +97,18 @@ impl CompactService {
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
+            tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
             mempool,
             ping_enabled: false,
         }
+    }
+
+    /// Configures the sizes of the in-memory RPC caches across all clones made after this call.
+    /// The default is [`CacheConfig::default`].
+    pub fn with_cache_config(mut self, config: CacheConfig) -> Self {
+        self.tree_state_cache = Arc::new(TreeStateCache::new(config.tree_state_entries));
+        self
     }
 
     /// Answers `Ping` when `enabled` is set. Testing only.
@@ -146,16 +159,6 @@ impl CompactService {
 
     pub(crate) fn snapshot(&self) -> ServingSnapshot {
         self.snapshots.borrow().clone()
-    }
-
-    async fn record_as<T: StoredBlock + Send + 'static>(
-        &self,
-        request: proto::BlockId,
-    ) -> Result<T, Status> {
-        let snapshot = self.snapshot();
-        ensure_ready(&snapshot)?;
-        let key = BlockKey::try_from(request)?;
-        self.indexed_record_as(&snapshot, key).await
     }
 
     /// The block that `key` names, from the volatile head or the index at the generation of

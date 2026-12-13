@@ -31,4 +31,4 @@ pub use daemon::run_daemon;
 pub use remote::RemoteConfig;
 pub use replicate::ReplicaSource;
 pub use telemetry::{LogFormat, OtlpConfig, TelemetryConfig, TelemetryGuard, init_telemetry};
-pub use ztreamer_service::WorkLimits;
+pub use ztreamer_service::{CacheConfig, WorkLimits};

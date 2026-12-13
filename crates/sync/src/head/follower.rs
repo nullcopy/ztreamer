@@ -75,7 +75,15 @@ impl HeadFollower {
         state: IndexState,
         volatile_head: Vec<CompactBlockRecord>,
     ) -> Result<(), SnapshotError> {
-        let snapshot = ServingSnapshot::with_head(state, volatile_head)?;
+        let old = self.snapshot.borrow().clone();
+        let deep_reorg = !old.ready
+            || old.durable_tip.is_some_and(|old_durable| {
+                state
+                    .durable_tip()
+                    .is_none_or(|new_durable| new_durable.height < old_durable.height)
+            });
+        let deep_reorg_epoch = old.deep_reorg_epoch + u64::from(deep_reorg);
+        let snapshot = ServingSnapshot::with_head(state, volatile_head, deep_reorg_epoch)?;
         self.snapshot.send_replace(snapshot);
         Ok(())
     }

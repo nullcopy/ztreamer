@@ -5,13 +5,20 @@ use std::sync::{Arc, PoisonError, RwLock};
 use tokio::sync::Mutex;
 use tonic::Status;
 use tracing::Span;
-use zakura_chain::{block, subtree::NoteCommitmentSubtreeIndex};
-use ztreamer_chain::codec::{CompactBlockRecord, RecordHeader};
+use zakura_chain::{
+    block,
+    subtree::{NoteCommitmentSubtreeIndex, TRACKED_SUBTREE_HEIGHT},
+};
+use ztreamer_backend::TreeState;
+use ztreamer_chain::codec::{RecordHeader, RecordTreeMeta, StoredBlock as _, TreeSizes};
 use ztreamer_index::index::{BlockId, Index, IndexError, IndexSnapshot};
 use ztreamer_protocol::proto;
 use ztreamer_snapshot::manifest_entry::Frontiers;
 
-use super::{CompactService, RpcStream, ServingSnapshot};
+use super::{
+    BlockKey, CompactService, RpcStream, ServingSnapshot, cache::TreeStateSource, ensure_ready,
+    ensure_tip_ready,
+};
 
 /// Per-pool incremental cache of `GetSubtreeRoots` answers from index 0, indexed by
 /// `ShieldedProtocol`.
@@ -59,51 +66,106 @@ impl CachedRoots {
 }
 
 impl CompactService {
-    /// Answers `GetTreeState`: from the note commitment trees of the index when they reach the
-    /// block, else from the backend.
+    /// Answers `GetTreeState`: from the in-memory cache, else the note commitment trees of the
+    /// index when they reach the block, else from the backend.
     pub async fn tree_state(&self, request: proto::BlockId) -> Result<proto::TreeState, Status> {
-        let record = self.record_as::<CompactBlockRecord>(request).await?;
-        let frontiers = match self.indexed_frontiers(&record).await? {
-            Some(frontiers) => frontiers,
-            None => Frontiers::from(&self.backend.tree_state(record.hash).await?),
-        };
-        Ok(proto::TreeState {
-            network: self.chain_name.to_string(),
-            height: u64::from(record.height),
-            hash: record.hash.to_string(),
-            time: record.time,
-            sapling_tree: hex::encode(frontiers.sapling),
-            orchard_tree: hex::encode(frontiers.orchard),
-            ironwood_tree: hex::encode(frontiers.ironwood),
-        })
+        let snapshot = self.snapshot();
+        ensure_ready(&snapshot)?;
+        let key = BlockKey::try_from(request)?;
+        self.tree_state_in_snapshot(&snapshot, key).await
     }
 
-    /// The frontiers at the end of `record` from the trees of the index, at the generation of
-    /// the serving snapshot. `None` if the trees do not reach the block yet, or if the index moved
-    /// to another generation: the backend answers by hash then.
-    async fn indexed_frontiers(
+    async fn tree_state_in_snapshot(
         &self,
-        record: &CompactBlockRecord,
-    ) -> Result<Option<Frontiers>, Status> {
-        let index = Arc::clone(&self.index);
-        let generation = self.snapshot().generation;
-        let (height, sizes) = (record.height, record.end_tree_sizes);
-        let span = Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| match index.snapshot(generation) {
-                Ok(snapshot) => snapshot.tree_frontiers(height, sizes),
-                Err(IndexError::Generation { .. }) => Ok(None),
-                Err(error) => Err(error),
+        snapshot: &ServingSnapshot,
+        key: BlockKey,
+    ) -> Result<proto::TreeState, Status> {
+        if let BlockKey::Height(height) = key
+            && let Some(cached) = self.tree_state_cache.get_finalized_height(height, snapshot)
+        {
+            return Ok((*cached).clone());
+        }
+
+        let volatile = match key {
+            BlockKey::Height(height) => snapshot.volatile(height),
+            BlockKey::Hash(hash) => {
+                snapshot.volatile_head.iter().find(|record| record.hash == hash)
+            }
+        };
+        if let Some(record) = volatile {
+            ensure_tip_ready(snapshot)?;
+            let meta = RecordTreeMeta::from_record(record);
+            return self.tree_state_from_backend(meta, snapshot).await;
+        }
+
+        let meta = self.indexed_record_as::<RecordTreeMeta>(snapshot, key).await?;
+        if let Some(cached) = self.tree_state_cache.get_by_hash(&meta.hash) {
+            self.tree_state_cache.record_finalized(meta.height, meta.hash, snapshot);
+            return Ok((*cached).clone());
+        }
+
+        let cached = self
+            .tree_state_cache
+            .get_or_compute(meta.height, meta.hash, snapshot, || async {
+                let index = Arc::clone(&self.index);
+                let generation = snapshot.generation;
+                let span = Span::current();
+                let frontiers = tokio::task::spawn_blocking(move || {
+                    span.in_scope(|| {
+                        let reader = index.snapshot(generation)?;
+                        reader.tree_frontiers(meta.height, meta.end_tree_sizes)
+                    })
+                })
+                .await
+                .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
+                .map_err(Status::from)?;
+                if let Some(frontiers) = frontiers {
+                    return Ok((
+                        format_tree_state(&self.chain_name, meta, frontiers),
+                        Some(TreeStateSource::Indexed),
+                    ));
+                }
+                self.fetch_backend_tree_state(meta).await
             })
-        })
-        .await
-        .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
-        .map_err(Status::from)
+            .await?;
+        Ok((*cached).clone())
+    }
+
+    async fn tree_state_from_backend(
+        &self,
+        meta: RecordTreeMeta,
+        snapshot: &ServingSnapshot,
+    ) -> Result<proto::TreeState, Status> {
+        let cached = self
+            .tree_state_cache
+            .get_or_compute(meta.height, meta.hash, snapshot, || {
+                self.fetch_backend_tree_state(meta)
+            })
+            .await?;
+        Ok((*cached).clone())
+    }
+
+    async fn fetch_backend_tree_state(
+        &self,
+        meta: RecordTreeMeta,
+    ) -> Result<(proto::TreeState, Option<TreeStateSource>), Status> {
+        let trees = self.backend.tree_state(meta.hash).await?;
+        let source =
+            backend_matches_sizes(&trees, meta.end_tree_sizes).then_some(TreeStateSource::Backend);
+        let frontiers = Frontiers::from(&trees);
+        Ok((format_tree_state(&self.chain_name, meta, frontiers), source))
     }
 
     /// Answers `GetLatestTreeState`.
     pub async fn latest_tree_state(&self) -> Result<proto::TreeState, Status> {
-        self.tree_state(self.latest_block()?).await
+        let snapshot = self.snapshot();
+        ensure_tip_ready(&snapshot)?;
+        let tip =
+            snapshot.visible_tip.ok_or_else(|| Status::unavailable("compact index is empty"))?;
+        if let Some(cached) = self.tree_state_cache.get_by_hash(&tip.hash) {
+            return Ok((*cached).clone());
+        }
+        self.tree_state_in_snapshot(&snapshot, BlockKey::Hash(tip.hash)).await
     }
 
     /// Answers `GetSubtreeRoots`.
@@ -186,6 +248,24 @@ impl CompactService {
             },
             None => 0,
         };
+        // On an ordinary forward tip extension where the volatile tip's cumulative commitment
+        // count proves no new 65,536-note subtree completed, reuse the cached roots without an
+        // upstream `z_getsubtreesbyindex` round-trip.
+        if let Some(prev) = previous
+            && prev.above_tip.is_empty()
+            && valid_prefix == prev.roots.len()
+            && let Some(tip) = snapshot.visible_tip
+            && let Some(tip_record) = snapshot.volatile(tip.height)
+        {
+            let pool_size = pool_tree_size(tip_record.end_tree_sizes, protocol);
+            if pool_size > 0 && (pool_size >> TRACKED_SUBTREE_HEIGHT) as usize == prev.roots.len() {
+                return Ok(Some(CachedRoots {
+                    view: (snapshot.generation, snapshot.visible_tip),
+                    roots: Arc::clone(&prev.roots),
+                    above_tip: Arc::clone(&prev.above_tip),
+                }));
+            }
+        }
         let mut tail = match u16::try_from(valid_prefix) {
             Ok(start) => {
                 self.node_subtrees(protocol, NoteCommitmentSubtreeIndex(start), None).await?
@@ -318,6 +398,43 @@ impl CompactService {
         })
         .await
         .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))
+    }
+}
+
+const fn pool_tree_size(sizes: TreeSizes, protocol: proto::ShieldedProtocol) -> u32 {
+    match protocol {
+        proto::ShieldedProtocol::Sapling => sizes.sapling,
+        proto::ShieldedProtocol::Orchard => sizes.orchard,
+        proto::ShieldedProtocol::Ironwood => sizes.ironwood,
+    }
+}
+
+/// Returns `true` when every pool in `trees` has the exact commitment count recorded in `sizes`.
+///
+/// Real Zcash nodes satisfy this for every block; test stubs that return empty trees for non-empty
+/// blocks are left uncached so local tree indexing can supersede them.
+fn backend_matches_sizes(trees: &TreeState, sizes: TreeSizes) -> bool {
+    let sapling = trees.sapling.as_ref().map_or(0, |tree| tree.count());
+    let orchard = trees.orchard.as_ref().map_or(0, |tree| tree.count());
+    let ironwood = trees.ironwood.as_ref().map_or(0, |tree| tree.count());
+    sapling == u64::from(sizes.sapling)
+        && orchard == u64::from(sizes.orchard)
+        && ironwood == u64::from(sizes.ironwood)
+}
+
+fn format_tree_state(
+    chain_name: &str,
+    meta: RecordTreeMeta,
+    frontiers: Frontiers,
+) -> proto::TreeState {
+    proto::TreeState {
+        network: chain_name.to_owned(),
+        height: u64::from(meta.height),
+        hash: meta.hash.to_string(),
+        time: meta.time,
+        sapling_tree: hex::encode(frontiers.sapling),
+        orchard_tree: hex::encode(frontiers.orchard),
+        ironwood_tree: hex::encode(frontiers.ironwood),
     }
 }
 
