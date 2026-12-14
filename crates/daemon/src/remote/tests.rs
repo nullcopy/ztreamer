@@ -214,13 +214,16 @@ fn node_info(chain: &str, upgrades: serde_json::Value) -> GetBlockchainInfoRespo
 #[test]
 fn mainnet_refuses_a_node_with_another_nu8_height() {
     let built = NetworkUpgrade::Nu8.activation_height(&Network::Mainnet);
+    assert_eq!(built, Some(Height(3_685_000)));
     let nu8 = |height: u32| json!({ "42e13092": { "name": "NU8", "activationheight": height, "status": "pending" } });
-    let matching = built.map_or_else(|| json!({}), |height| nu8(height.0));
-    let other = nu8(built.map_or(4_000_000, |height| height.0 + 1));
+    let matching = nu8(3_685_000);
+    let other = nu8(3_685_001);
 
     check_mainnet_nu8_height(&node_info("main", matching)).unwrap();
-    let error = check_mainnet_nu8_height(&node_info("main", other)).unwrap_err();
-    assert!(error.to_string().contains("Mainnet NU8 activation height"), "{error}");
+    for mismatched in [other, json!({})] {
+        let error = check_mainnet_nu8_height(&node_info("main", mismatched)).unwrap_err();
+        assert!(error.to_string().contains("Mainnet NU8 activation height"), "{error}");
+    }
 }
 
 #[test]
