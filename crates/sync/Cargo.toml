@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-sync"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -16,9 +16,9 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tonic = "0.14.6"
 tracing = "0.1"
 zakura-chain.workspace = true
-ztreamer-blocking = { path = "../blocking", version = "0.4.3-nu8" }
-ztreamer-chain = { path = "../chain", version = "0.4.3-nu8" }
-ztreamer-index = { path = "../index", version = "0.4.3-nu8" }
+ztreamer-blocking = { path = "../blocking", version = "0.4.4" }
+ztreamer-chain = { path = "../chain", version = "0.4.4" }
+ztreamer-index = { path = "../index", version = "0.4.4" }
 
 [dev-dependencies]
 heed = { version = "0.22.1", default-features = false }

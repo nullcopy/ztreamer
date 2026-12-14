@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-blocking"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true

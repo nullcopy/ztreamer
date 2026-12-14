@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-daemon"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -39,17 +39,17 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zakura-chain.workspace = true
 zakura-rpc.workspace = true
 zakurad = { workspace = true, features = ["indexer"] }
-ztreamer-backend = { path = "../backend", version = "0.4.3-nu8" }
-ztreamer-embedded = { path = "../embedded", version = "0.4.3-nu8" }
-ztreamer-import = { path = "../import", version = "0.4.3-nu8" }
-ztreamer-index = { path = "../index", version = "0.4.3-nu8" }
-ztreamer-p2p = { path = "../p2p", version = "0.4.3-nu8" }
-ztreamer-protocol = { path = "../protocol", version = "0.4.3-nu8" }
-ztreamer-remote = { path = "../remote", version = "0.4.3-nu8" }
-ztreamer-replicator = { path = "../replicator", version = "0.4.3-nu8" }
-ztreamer-service = { path = "../service", version = "0.4.3-nu8" }
-ztreamer-snapshot = { path = "../snapshot", version = "0.4.3-nu8" }
-ztreamer-sync = { path = "../sync", version = "0.4.3-nu8" }
+ztreamer-backend = { path = "../backend", version = "0.4.4" }
+ztreamer-embedded = { path = "../embedded", version = "0.4.4" }
+ztreamer-import = { path = "../import", version = "0.4.4" }
+ztreamer-index = { path = "../index", version = "0.4.4" }
+ztreamer-p2p = { path = "../p2p", version = "0.4.4" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.4" }
+ztreamer-remote = { path = "../remote", version = "0.4.4" }
+ztreamer-replicator = { path = "../replicator", version = "0.4.4" }
+ztreamer-service = { path = "../service", version = "0.4.4" }
+ztreamer-snapshot = { path = "../snapshot", version = "0.4.4" }
+ztreamer-sync = { path = "../sync", version = "0.4.4" }
 
 [dev-dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
