@@ -20,7 +20,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
 
     let orchard = project_block(
         record.to_proto(),
-        PoolSelection::from_request(&[proto::PoolType::Orchard as i32]).unwrap(),
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap(),
         false,
     );
     assert!(orchard.header.is_empty());
@@ -30,8 +30,7 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     assert!(orchard.vtx[0].ironwood_actions.is_empty());
     assert_eq!(orchard.chain_metadata.unwrap().ironwood_commitment_tree_size, 15);
 
-    let nullifiers =
-        project_block(record.to_proto(), PoolSelection::from_request(&[]).unwrap(), true);
+    let nullifiers = project_block(record.to_proto(), PoolSelection::ALL_SHIELDED, true);
     assert_eq!(nullifiers.vtx[0].fee, 20_000);
     assert_eq!(nullifiers.vtx[0].spends[0].nf, vec![7; 32]);
     assert!(nullifiers.vtx[0].outputs.is_empty());
@@ -40,58 +39,79 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
     assert!(nullifiers.vtx[0].ironwood_actions[0].ciphertext.is_empty());
     assert_eq!(nullifiers.chain_metadata.unwrap(), proto::ChainMetadata::default());
 
-    let transparent = PoolSelection::from_request(&[proto::PoolType::Transparent as i32]).unwrap();
+    let transparent =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Transparent as i32], false).unwrap();
     assert!(transparent.transparent);
+    assert!(!transparent.pq_transparent);
     assert!(!transparent.is_all());
+    let pq = PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true)
+        .unwrap();
+    assert!(!pq.transparent);
+    assert!(pq.pq_transparent);
+    assert!(!pq.is_all());
     assert_eq!(
-        PoolSelection::from_request(&[proto::PoolType::Invalid as i32]).unwrap_err().code(),
-        tonic::Code::InvalidArgument
-    );
-    assert_eq!(
-        PoolSelection::from_request(&[99]).unwrap_err().code(),
-        tonic::Code::InvalidArgument
-    );
-    assert_eq!(
-        PoolSelection::from_request(&[proto::PoolType::PqTransparent as i32]).unwrap_err().code(),
-        tonic::Code::Unimplemented
-    );
-    assert_eq!(
-        PoolSelection::from_request(&[
-            proto::PoolType::Orchard as i32,
-            proto::PoolType::PqTransparent as i32,
-        ])
-        .unwrap_err()
-        .code(),
-        tonic::Code::Unimplemented
-    );
-    // Invalid pool types take precedence over UNIMPLEMENTED for PQ_TRANSPARENT.
-    assert_eq!(
-        PoolSelection::from_request(&[proto::PoolType::PqTransparent as i32, 99])
+        PoolSelection::from_mempool_request(&[proto::PoolType::Invalid as i32], false)
             .unwrap_err()
             .code(),
         tonic::Code::InvalidArgument
     );
     assert_eq!(
-        PoolSelection::from_request(&[
-            proto::PoolType::PqTransparent as i32,
-            proto::PoolType::Invalid as i32,
-        ])
-        .unwrap_err()
-        .code(),
+        PoolSelection::from_mempool_request(&[99], false).unwrap_err().code(),
         tonic::Code::InvalidArgument
     );
+    assert_eq!(
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false)
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        PoolSelection::from_mempool_request(
+            &[proto::PoolType::Orchard as i32, proto::PoolType::PqTransparent as i32],
+            false,
+        )
+        .unwrap_err()
+        .code(),
+        tonic::Code::Unimplemented
+    );
+    // Invalid pool types take precedence over UNIMPLEMENTED for PQ_TRANSPARENT.
+    for pq_compact_support in [false, true] {
+        assert_eq!(
+            PoolSelection::from_mempool_request(
+                &[proto::PoolType::PqTransparent as i32, 99],
+                pq_compact_support,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            PoolSelection::from_mempool_request(
+                &[proto::PoolType::PqTransparent as i32, proto::PoolType::Invalid as i32],
+                pq_compact_support,
+            )
+            .unwrap_err()
+            .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
 
     // GetBlockRangeNullifiers strips TRANSPARENT and PQ_TRANSPARENT first, then defaults to all
     // shielded pools when empty.
-    for stripped_to_default in [
-        vec![],
-        vec![proto::PoolType::Transparent as i32],
-        vec![proto::PoolType::PqTransparent as i32],
-        vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
-    ] {
-        let selection = PoolSelection::from_range_request(&stripped_to_default, true).unwrap();
-        assert!(selection.is_all(), "{stripped_to_default:?}");
-        assert!(!selection.transparent);
+    for pq_compact_support in [false, true] {
+        for stripped_to_default in [
+            vec![],
+            vec![proto::PoolType::Transparent as i32],
+            vec![proto::PoolType::PqTransparent as i32],
+            vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
+        ] {
+            let selection =
+                PoolSelection::from_range_request(&stripped_to_default, true, pq_compact_support)
+                    .unwrap();
+            assert!(selection.is_all(), "{stripped_to_default:?}");
+            assert!(!selection.transparent);
+            assert!(!selection.pq_transparent);
+        }
     }
     let orchard_nullifiers = PoolSelection::from_range_request(
         &[
@@ -100,17 +120,19 @@ fn validates_pools_and_projects_full_and_nullifier_blocks() {
             proto::PoolType::Orchard as i32,
         ],
         true,
+        false,
     )
     .unwrap();
     assert_eq!(
         orchard_nullifiers,
-        PoolSelection::from_request(&[proto::PoolType::Orchard as i32]).unwrap()
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap()
     );
     for invalid in [0, 99] {
         assert_eq!(
             PoolSelection::from_range_request(
                 &[proto::PoolType::PqTransparent as i32, invalid],
-                true
+                true,
+                false,
             )
             .unwrap_err()
             .code(),
@@ -133,7 +155,7 @@ fn encoded_projection_gives_the_bytes_of_the_decoded_projection() {
         for subset in 0..8 {
             let requested: Vec<_> =
                 (0..3).filter(|bit| subset & (1 << bit) != 0).map(|bit| pool_types[bit]).collect();
-            let pools = PoolSelection::from_request(&requested).unwrap();
+            let pools = PoolSelection::from_mempool_request(&requested, false).unwrap();
             for nullifiers in [false, true] {
                 let expected = project_block(record.to_proto(), pools, nullifiers).encode_to_vec();
                 let projected = pools.project_encoded_block(&encoded, nullifiers).unwrap();
@@ -226,7 +248,8 @@ fn mempool_projection_prunes_the_pools_the_client_did_not_request() {
     });
     let transactions = vec![entry(&sapling), entry(&orchard)];
 
-    let pools = PoolSelection::from_request(&[proto::PoolType::Orchard as i32]).unwrap();
+    let pools =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
     let compact = compact_mempool_txs(&transactions, pools, &[]).unwrap();
 
     assert_eq!(compact.len(), 1);
@@ -235,7 +258,8 @@ fn mempool_projection_prunes_the_pools_the_client_did_not_request() {
     assert!(compact[0].spends.is_empty());
     assert!(!compact[0].actions.is_empty());
 
-    let pools = PoolSelection::from_request(&[proto::PoolType::Ironwood as i32]).unwrap();
+    let pools =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Ironwood as i32], false).unwrap();
     assert!(compact_mempool_txs(&transactions, pools, &[]).unwrap().is_empty());
 }
 
@@ -271,12 +295,13 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
         vec![proto::PoolType::Transparent as i32],
         vec![proto::PoolType::Transparent as i32, proto::PoolType::Orchard as i32],
     ] {
-        let pools = PoolSelection::from_mempool_request(&types).unwrap();
+        let pools = PoolSelection::from_mempool_request(&types, false).unwrap();
         let compact = compact_mempool_txs(&entries, pools, &[]).unwrap();
         let mut block = proto::CompactBlock { vtx: legacy.clone(), ..Default::default() };
         block.vtx[0].index = 1;
         let mut block = project_block(block, pools, false);
-        add_transparent_txs(&mut block, [&transparent, &orchard]);
+        add_transparent_txs(&mut block, [&transparent, &orchard], pools.transparent_overlay(false))
+            .unwrap();
         let mut expected = compact.clone();
         if expected.len() > 1 {
             expected[1].index = 1;
@@ -302,18 +327,18 @@ fn mempool_transparent_fields_are_opt_in_and_preserve_wire_values() {
     }
     for invalid in [0, 99] {
         assert_eq!(
-            PoolSelection::from_mempool_request(&[invalid]).unwrap_err().code(),
+            PoolSelection::from_mempool_request(&[invalid], false).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
     }
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32])
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], false)
             .unwrap_err()
             .code(),
         tonic::Code::Unimplemented
     );
     assert_eq!(
-        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32, 99])
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32, 99], false)
             .unwrap_err()
             .code(),
         tonic::Code::InvalidArgument
@@ -356,13 +381,262 @@ fn v7_pq_inputs_do_not_leak_into_legacy_compact_vin() {
         vtx: vec![proto::CompactTx { index: 0, txid: vec![0xaa; 32], ..Default::default() }],
         ..Default::default()
     };
-    add_transparent_txs(&mut block, [&mixed]);
+    add_transparent_txs(&mut block, [&mixed], TransparentOverlay { legacy: true, pq: false })
+        .unwrap();
     assert_eq!(block.vtx.len(), 1);
     assert_eq!(
         block.vtx[0].vin,
         vec![proto::CompactTxIn { prevout_txid: legacy_prevout.to_vec(), prevout_index: 4 }]
     );
     assert_eq!(block.vtx[0].vout, vec![proto::TxOut { value: 123, script_pub_key: vec![0x51] }]);
+    assert!(block.vtx[0].pq_vin.is_empty());
+    assert!(block.vtx[0].pq_vout.is_empty());
+}
+
+#[test]
+fn v7_pq_overlay_and_mempool_keep_outpoint_indices_and_pool_separation() {
+    use zakura_chain::{
+        amount::{Amount, NegativeAllowed, NonNegative},
+        block::Height,
+        parameters::NetworkUpgrade,
+        transaction::{
+            LockTime,
+            v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+        },
+        transparent,
+    };
+
+    let pq_lock = |byte: u8| transparent::PqLock {
+        parameters: transparent::PqParameters::Bonsai,
+        commitment: [byte; transparent::PQ_COMMITMENT_BYTES],
+    };
+    let pq_out = |value: u64, byte: u8| transparent::PqOutput {
+        value: value.try_into().unwrap(),
+        lock: pq_lock(byte),
+    };
+
+    // Coinbase with 1 legacy output (index 0) and 1 PQ output (index 1).
+    let coinbase = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: vec![transparent::Output {
+            value: 5_000_u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: Amount::<NegativeAllowed>::try_from(-15_000_i64).unwrap(),
+                coinbase: Amount::<NegativeAllowed>::try_from(15_000_i64).unwrap(),
+                fee: Amount::<NegativeAllowed>::try_from(10_000_i64).unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: Some(
+                CoinbaseBundle::new(
+                    Height(100),
+                    Amount::<NonNegative>::try_from(15_000_i64).unwrap(),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .unwrap(),
+            ),
+            pq_inputs: Vec::new(),
+            pq_outputs: vec![pq_out(10_000, 0x11)],
+        }),
+    };
+
+    // Legacy-only tx: must be omitted when only PQ_TRANSPARENT is requested.
+    let legacy_only = Transaction::V1 {
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint { hash: transaction::Hash([0x03; 32]), index: 0 },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: 400_u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        }],
+        lock_time: LockTime::unlocked(),
+    };
+
+    // Mixed v7 tx with 2 legacy outputs (indices 0, 1) and 2 PQ outputs (indices 2, 3),
+    // plus 1 legacy input and 1 PQ input, and an explicit fee of 12_000 zatoshis.
+    let mixed = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(200),
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint { hash: transaction::Hash([0x04; 32]), index: 0 },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![
+            transparent::Output {
+                value: 1_000_u64.try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            },
+            transparent::Output {
+                value: 2_000_u64.try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x52]),
+            },
+        ],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: Amount::<NegativeAllowed>::try_from(12_000_i64).unwrap(),
+                fee: Amount::<NegativeAllowed>::try_from(-12_000_i64).unwrap(),
+                ..ValueDeltas::default()
+            },
+            pq_inputs: vec![transparent::PqInput {
+                outpoint: transparent::OutPoint { hash: transaction::Hash([0x05; 32]), index: 7 },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[0x01]),
+            }],
+            pq_outputs: vec![pq_out(3_000, 0x22), pq_out(4_000, 0x33)],
+            ..V7Fields::default()
+        }),
+    };
+
+    let expected_mixed_pq_vin =
+        vec![proto::CompactTxIn { prevout_txid: vec![0x05; 32], prevout_index: 7 }];
+    let expected_mixed_pq_vout = vec![
+        proto::CompactPqTxOut {
+            value: 3_000,
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x22; 32],
+            index: 2,
+        },
+        proto::CompactPqTxOut {
+            value: 4_000,
+            format: 0,
+            scheme: 1,
+            commitment: vec![0x33; 32],
+            index: 3,
+        },
+    ];
+
+    // PQ-only block overlay: omits legacy_only, keeps coinbase fee at 0, sets mixed fee to 12_000,
+    // keeps legacy vin/vout empty, and computes PQ output indices offset by legacy output count.
+    let mut pq_only_block = proto::CompactBlock::default();
+    add_transparent_txs(
+        &mut pq_only_block,
+        [&coinbase, &legacy_only, &mixed],
+        TransparentOverlay::PQ_ONLY,
+    )
+    .unwrap();
+    assert_eq!(pq_only_block.vtx.len(), 2);
+    assert_eq!(
+        pq_only_block.vtx[0],
+        proto::CompactTx {
+            index: 0,
+            txid: coinbase.hash().0.to_vec(),
+            fee: 0,
+            pq_vout: vec![proto::CompactPqTxOut {
+                value: 10_000,
+                format: 0,
+                scheme: 1,
+                commitment: vec![0x11; 32],
+                index: 1,
+            }],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        pq_only_block.vtx[1],
+        proto::CompactTx {
+            index: 2,
+            txid: mixed.hash().0.to_vec(),
+            fee: 12_000,
+            pq_vin: expected_mixed_pq_vin.clone(),
+            pq_vout: expected_mixed_pq_vout.clone(),
+            ..Default::default()
+        }
+    );
+
+    // Combined legacy + PQ block overlay populates both sections without cross-leakage.
+    let mut combined_block = proto::CompactBlock::default();
+    add_transparent_txs(
+        &mut combined_block,
+        [&coinbase, &legacy_only, &mixed],
+        TransparentOverlay { legacy: true, pq: true },
+    )
+    .unwrap();
+    assert_eq!(combined_block.vtx.len(), 3);
+    assert_eq!(combined_block.vtx[1].index, 1);
+    assert!(combined_block.vtx[1].pq_vin.is_empty() && combined_block.vtx[1].pq_vout.is_empty());
+    assert_eq!(combined_block.vtx[2].vin.len(), 1);
+    assert_eq!(combined_block.vtx[2].vout.len(), 2);
+    assert_eq!(combined_block.vtx[2].pq_vin, expected_mixed_pq_vin);
+    assert_eq!(combined_block.vtx[2].pq_vout, expected_mixed_pq_vout);
+
+    // Mempool projection with PQ_TRANSPARENT only, TRANSPARENT only, and both.
+    let entries = [entry(&legacy_only), entry(&mixed)];
+    let pq_pools =
+        PoolSelection::from_mempool_request(&[proto::PoolType::PqTransparent as i32], true)
+            .unwrap();
+    let pq_mempool = compact_mempool_txs(&entries, pq_pools, &[]).unwrap();
+    assert_eq!(
+        pq_mempool,
+        vec![proto::CompactTx {
+            txid: mixed.hash().0.to_vec(),
+            fee: 12_000,
+            pq_vin: expected_mixed_pq_vin.clone(),
+            pq_vout: expected_mixed_pq_vout.clone(),
+            ..Default::default()
+        }]
+    );
+
+    let both_pools = PoolSelection::from_mempool_request(
+        &[proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32],
+        true,
+    )
+    .unwrap();
+    let both_mempool = compact_mempool_txs(&entries, both_pools, &[]).unwrap();
+    assert_eq!(both_mempool.len(), 2);
+    assert!(both_mempool[0].pq_vin.is_empty() && both_mempool[0].pq_vout.is_empty());
+    assert_eq!(both_mempool[1].vin.len(), 1);
+    assert_eq!(both_mempool[1].vout.len(), 2);
+    assert_eq!(both_mempool[1].pq_vin, expected_mixed_pq_vin);
+    assert_eq!(both_mempool[1].pq_vout, expected_mixed_pq_vout);
+
+    // Interleaved shielded + PQ-only linear merge preserves strict index order and shielded fields.
+    let mut interleaved = proto::CompactBlock {
+        vtx: vec![
+            proto::CompactTx {
+                index: 1,
+                txid: vec![0xaa; 32],
+                spends: vec![proto::CompactSaplingSpend { nf: vec![0xbb; 32] }],
+                ..Default::default()
+            },
+            proto::CompactTx {
+                index: 3,
+                txid: vec![0xcc; 32],
+                spends: vec![proto::CompactSaplingSpend { nf: vec![0xdd; 32] }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    add_transparent_txs(
+        &mut interleaved,
+        [&coinbase, &legacy_only, &mixed, &legacy_only, &mixed],
+        TransparentOverlay::PQ_ONLY,
+    )
+    .unwrap();
+    let indices: Vec<u64> = interleaved.vtx.iter().map(|tx| tx.index).collect();
+    assert_eq!(indices, [0, 1, 2, 3, 4]);
+    assert_eq!(interleaved.vtx[1].spends[0].nf, vec![0xbb; 32]);
+    assert_eq!(interleaved.vtx[3].spends[0].nf, vec![0xdd; 32]);
+    assert_eq!(interleaved.vtx[2].pq_vout, expected_mixed_pq_vout);
+    assert_eq!(interleaved.vtx[4].pq_vout, expected_mixed_pq_vout);
 }
 
 #[test]
@@ -375,6 +649,7 @@ fn v7_transparent_and_mempool_projections_set_compact_fee() {
             LockTime,
             v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         },
+        transparent,
     };
 
     let v7_with_fee = |fee_delta: i64, coinbase: Option<CoinbaseBundle>| Transaction::V7 {
@@ -435,7 +710,12 @@ fn v7_transparent_and_mempool_projections_set_compact_fee() {
         ],
         ..Default::default()
     };
-    add_transparent_txs(&mut block, [&normal, &positive_delta, &oversized_delta, &coinbase]);
+    add_transparent_txs(
+        &mut block,
+        [&normal, &positive_delta, &oversized_delta, &coinbase],
+        TransparentOverlay { legacy: true, pq: false },
+    )
+    .unwrap();
     assert_eq!(block.vtx[0].fee, 15_000);
     assert_eq!(block.vtx[1].fee, 0);
     assert_eq!(block.vtx[2].fee, 0);
@@ -593,7 +873,7 @@ fn every_pool_record() -> CompactBlockRecord {
 }
 
 fn all_pools() -> PoolSelection {
-    PoolSelection::from_request(&[]).unwrap()
+    PoolSelection::ALL_SHIELDED
 }
 
 fn entry(transaction: &Transaction) -> (Vec<u8>, transaction::Hash) {

@@ -7,7 +7,6 @@
 //! sizes come from the tree state of the node at the block.
 
 use tonic::Status;
-use tracing::Span;
 use zakura_chain::block;
 use ztreamer_backend::{BlockHandle, StateBackend, TreeState};
 use ztreamer_chain::{
@@ -16,7 +15,9 @@ use ztreamer_chain::{
     types::RawIndexBlock,
 };
 
-/// The record of the best-chain block at `height` of the node.
+use super::super::work_limit::WorkPermit;
+
+/// The compact record and full block handle of the best-chain block at `height` of the node.
 ///
 /// Fails with `OUT_OF_RANGE` if the node has no block at `height`, as lightwalletd does for a
 /// block above the tip of its node, and with `UNAVAILABLE` if the node does not answer.
@@ -26,19 +27,22 @@ use ztreamer_chain::{
     skip_all,
     fields(block_height = height)
 )]
-pub(crate) async fn node_record(
+pub(crate) async fn node_block(
     backend: &dyn StateBackend,
     height: u32,
-) -> Result<CompactBlockRecord, Status> {
+    permit: &WorkPermit,
+) -> Result<(CompactBlockRecord, BlockHandle), Status> {
     let block = backend
         .block_at_height(block::Height(height))
         .await?
         .ok_or_else(|| Status::out_of_range(format!("block {height} is above the chain tip")))?;
     let end_tree_sizes = tree_sizes(&backend.tree_state(block.hash()).await?)?;
-    let span = Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(|| compact_record(&block, end_tree_sizes)))
+    let block_for_parse = block.clone();
+    let record = permit
+        .spawn_blocking(move || compact_record(&block_for_parse, end_tree_sizes))
         .await
-        .map_err(|error| Status::unavailable(format!("block conversion failed: {error}")))?
+        .map_err(|error| Status::unavailable(format!("block conversion failed: {error}")))??;
+    Ok((record, block))
 }
 
 /// Converts `block` as the index does. `end_tree_sizes` are the tree sizes after the block.

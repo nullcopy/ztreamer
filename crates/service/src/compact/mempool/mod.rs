@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
-use tracing::{Instrument as _, Span};
+use tracing::Instrument as _;
 use zakura_chain::{serialization::ZcashDeserialize as _, transaction::Transaction};
 use zakura_rpc::server::error::LegacyCode;
 use ztreamer_backend::{Rejection, Submission};
@@ -16,7 +16,7 @@ use ztreamer_protocol::proto;
 
 pub(crate) use self::cache::MempoolCache;
 use self::cache::MempoolSnapshot;
-use super::{CompactService, RpcStream, ensure_tip_ready};
+use super::{CompactService, RpcStream, ensure_tip_ready, work_limit::WorkClass};
 use crate::project::{PoolSelection, compact_mempool_tx_slices};
 
 /// The largest raw transaction that `SendTransaction` takes, in bytes.
@@ -134,18 +134,23 @@ impl CompactService {
         &self,
         request: proto::GetMempoolTxRequest,
     ) -> Result<RpcStream<proto::CompactTx>, Status> {
-        let pools = PoolSelection::from_mempool_request(&request.pool_types)?;
+        let pools =
+            PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?;
+        let permit = self.work_limit(WorkClass::Mempool).admit().await?;
         let tip = self.snapshots.borrow().visible_tip;
         let snapshot = self.mempool.snapshot(tip).await?;
         if snapshot.transactions.is_empty() {
             return Ok(Box::pin(tokio_stream::iter(std::iter::empty())));
         }
-        let span = Span::current();
-        let compact = tokio::task::spawn_blocking(move || {
-            span.in_scope(|| mempool_compact(&snapshot, pools, &request.exclude_txid_suffixes))
-        })
-        .await
-        .map_err(|error| Status::internal(format!("mempool conversion failed: {error}")))??;
+        // Move the permit into the blocking conversion so cancelled requests keep their slot until
+        // compaction exits, and release it once the response is materialized so slow readers
+        // cannot pin mempool permits via HTTP/2 backpressure.
+        let compact = permit
+            .into_spawn_blocking(move || {
+                mempool_compact(&snapshot, pools, &request.exclude_txid_suffixes)
+            })
+            .await
+            .map_err(|error| Status::internal(format!("mempool conversion failed: {error}")))??;
         Ok(Box::pin(tokio_stream::iter(compact.into_iter().map(Ok))))
     }
 }

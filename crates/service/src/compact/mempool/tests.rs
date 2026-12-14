@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use futures_util::StreamExt as _;
 use serde_json::json;
@@ -25,7 +25,9 @@ use super::{
     MAX_RAW_TRANSACTION_BYTES,
     cache::{MEMPOOL_REFRESH_INTERVAL, MEMPOOL_SNAPSHOT_TTL},
 };
-use crate::{CompactService, test_utils::CountingMempool};
+use crate::{
+    CompactService, WorkLimits, compact::work_limit::WorkClass, test_utils::CountingMempool,
+};
 
 /// A service over an empty index and a remote node with an empty mempool, and the sender of
 /// its snapshots. Its head is fresh.
@@ -544,4 +546,66 @@ fn refresh_emits_mempool_refresh_root_spans() {
         closed_spans_under(&lines, "test.caller", "mempool.refresh").next().is_none(),
         "mempool.refresh must be a root span, not a child of the caller request span"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mempool_tx_enforces_shared_work_admission() {
+    let backend = CountingMempool::new(vec![sapling_tx()]);
+    let (base, _snapshots, _dir) = counting_service(backend.clone());
+    let disabled = base.with_work_limits(WorkLimits::default().with_mempool(NonZeroUsize::new(1)));
+    let enabled = disabled.clone().with_pq_compact_support(true);
+
+    let held = enabled.work_limit(WorkClass::Mempool).admit().await.unwrap();
+
+    // Validation errors still fail immediately without waiting on admission.
+    let started = tokio::time::Instant::now();
+    let invalid = enabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::Invalid as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+    let unimpl = disabled
+        .mempool_tx(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::PqTransparent as i32],
+            ..Default::default()
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(unimpl.code(), tonic::Code::Unimplemented);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    // Valid requests wait for admission and fail with UNAVAILABLE before touching the backend.
+    for pool_types in [vec![], vec![proto::PoolType::PqTransparent as i32]] {
+        let error = enabled
+            .mempool_tx(proto::GetMempoolTxRequest { pool_types, ..Default::default() })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("mempool"), "{}", error.message());
+    }
+    assert_eq!(backend.calls(), 0);
+
+    // Once free, the permit is released after blocking conversion finishes, so an unconsumed
+    // response stream cannot pin mempool admission slots under slow-reader backpressure.
+    drop(held);
+    let unconsumed = enabled.mempool_tx(proto::GetMempoolTxRequest::default()).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let items: Vec<_> = enabled
+        .mempool_tx(proto::GetMempoolTxRequest::default())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(items.len(), 1);
+
+    let first_items: Vec<_> = unconsumed.map(Result::unwrap).collect().await;
+    assert_eq!(first_items.len(), 1);
 }

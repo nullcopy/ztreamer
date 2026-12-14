@@ -114,6 +114,9 @@ pub struct ServerConfig {
     pub metrics_listen: SocketAddr,
     /// Answer Ping. Testing only.
     pub ping_very_insecure: bool,
+    /// Serve `CompactTx.pqVin` and `CompactTx.pqVout` on demand from the node in `GetBlock`,
+    /// `GetBlockRange`, and `GetMempoolTx`, and report `LightdInfo.pqCompactSupport = true`.
+    pub pq_compact_support: bool,
     /// The concurrency limits of the gRPC server.
     pub limits: GrpcLimits,
     /// In-memory RPC cache sizes, TTLs, and background warming controls.
@@ -154,8 +157,9 @@ pub struct GrpcLimits {
     /// `None` sets no limit.
     pub max_concurrent_streams: Option<NonZeroU32>,
     /// The server-wide concurrency limits of the wallet service, over all connections. Currently
-    /// only [`WorkLimits::ranges`] is enforced by the RPC handlers; the remaining classes take
-    /// effect as follow-up changes wire them in.
+    /// [`WorkLimits::ranges`], [`WorkLimits::mempool`], and [`WorkLimits::unary_block`] are
+    /// enforced by the RPC handlers; the remaining classes take effect as follow-up changes wire
+    /// them in.
     pub work: WorkLimits,
 }
 

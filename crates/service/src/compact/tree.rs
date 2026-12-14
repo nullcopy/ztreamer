@@ -17,7 +17,7 @@ use ztreamer_snapshot::manifest_entry::Frontiers;
 
 use super::{
     BlockKey, CompactService, RpcStream, ServingSnapshot, cache::TreeStateSource, ensure_ready,
-    ensure_tip_ready,
+    ensure_tip_ready, work_limit::WorkPermit,
 };
 
 /// Per-pool incremental cache of `GetSubtreeRoots` answers from index 0, indexed by
@@ -98,7 +98,9 @@ impl CompactService {
             return self.tree_state_from_backend(meta, snapshot).await;
         }
 
-        let meta = self.indexed_record_as::<RecordTreeMeta>(snapshot, key).await?;
+        let meta = self
+            .indexed_record_as::<RecordTreeMeta>(snapshot, key, &WorkPermit::unlimited())
+            .await?;
         if let Some(cached) = self.tree_state_cache.get_by_hash(&meta.hash) {
             self.tree_state_cache.record_finalized(meta.height, meta.hash, snapshot);
             return Ok((*cached).clone());

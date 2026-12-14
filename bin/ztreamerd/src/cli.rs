@@ -153,6 +153,13 @@ struct DaemonArgs {
     #[arg(long)]
     ping_very_insecure: bool,
 
+    /// Serve CompactTx.pqVin and CompactTx.pqVout on demand from the node in GetBlock,
+    /// GetBlockRange, and GetMempoolTx, and report LightdInfo.pqCompactSupport = true. Does not
+    /// build a separate index; requests for post-NU8 PQ compact data fetch full blocks from the
+    /// node.
+    #[arg(long)]
+    pq_compact_support: bool,
+
     /// Exit after historical indexing instead of starting servers and the head follower.
     #[arg(long)]
     index_only: bool,
@@ -221,6 +228,7 @@ impl TryFrom<DaemonArgs> for DaemonConfig {
             tls,
             metrics_listen: args.metrics_listen,
             ping_very_insecure: args.ping_very_insecure,
+            pq_compact_support: args.pq_compact_support,
             limits: GrpcLimits {
                 max_concurrent_streams: NonZeroU32::new(args.grpc_max_concurrent_streams),
                 work: WorkLimits::default()
@@ -462,6 +470,17 @@ mod tests {
         let peer = parse(&two[2..]).unwrap().replicate_from.unwrap();
         assert_eq!(peer.to_string(), "peer:9068");
         assert_eq!(peer, ReplicaSource::Peer("http://peer:9068".parse().unwrap()));
+    }
+
+    #[test]
+    fn pq_compact_support_flag_is_opt_in() {
+        let default = DaemonConfig::try_from(Cli::parse_from(["ztreamerd"]).daemon).unwrap();
+        assert!(!default.servers.pq_compact_support);
+
+        let enabled =
+            DaemonConfig::try_from(Cli::parse_from(["ztreamerd", "--pq-compact-support"]).daemon)
+                .unwrap();
+        assert!(enabled.servers.pq_compact_support);
     }
 
     #[test]

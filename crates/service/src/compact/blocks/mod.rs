@@ -8,15 +8,17 @@ use std::sync::Arc;
 use tokio_stream::StreamExt;
 use tonic::Status;
 use zakura_chain::block;
+use ztreamer_backend::{BlockHandle, StateBackend};
 use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock};
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, proto};
 
-use self::node::node_record;
+use self::node::node_block;
 use super::{
-    BlockKey, CompactService, RpcStream, ensure_ready, reorganized, work_limit::WorkClass,
+    BlockKey, CompactService, RpcStream, ensure_ready, reorganized,
+    work_limit::{WorkClass, WorkPermit},
 };
-use crate::project::{PoolSelection, add_transparent_txs, project_block};
+use crate::project::{PoolSelection, TransparentOverlay, add_transparent_txs, project_block};
 
 impl CompactService {
     /// Returns a decoded block, optionally projected to nullifiers.
@@ -25,9 +27,8 @@ impl CompactService {
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<proto::CompactBlock, Status> {
-        let record = self.block_as::<ProtobufBlockRecord>(request).await?;
-        let pools = PoolSelection::from_request(&[]).expect("empty pool selection is valid");
-        Ok(project_block(record.0, pools, nullifiers))
+        let key = BlockKey::try_from(request)?;
+        self.block_by_key(key, nullifiers).await
     }
 
     /// Answers `GetBlock`, or `GetBlockNullifiers` when `nullifiers` is set.
@@ -36,16 +37,44 @@ impl CompactService {
         request: proto::BlockId,
         nullifiers: bool,
     ) -> Result<EncodedCompactBlock, Status> {
-        let block = self.block_as::<EncodedBlockRecord>(request).await?.block;
-        if !nullifiers {
-            return Ok(block);
+        let key = BlockKey::try_from(request)?;
+        let pre_nu8_height =
+            matches!(key, BlockKey::Height(height) if !self.pq_compact_active_at(height));
+        if !nullifiers
+            && self.pq_compact_support
+            && self.nu8_activation_height().is_some()
+            && !pre_nu8_height
+        {
+            return self.block_by_key(key, false).await.map(Into::into);
         }
-        PoolSelection::from_request(&[])
-            .expect("empty pool selection is valid")
-            .project_encoded_block(&block, true)
+        let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
+        let (record, _) = self.block_as::<EncodedBlockRecord>(key, &permit).await?;
+        if !nullifiers {
+            return Ok(record.block);
+        }
+        PoolSelection::ALL_SHIELDED.project_encoded_block(&record.block, true)
     }
 
-    /// The block that `request` names, as `T`.
+    async fn block_by_key(
+        &self,
+        key: BlockKey,
+        nullifiers: bool,
+    ) -> Result<proto::CompactBlock, Status> {
+        let permit = self.work_limit(WorkClass::UnaryBlock).admit().await?;
+        let (record, full) = self.block_as::<ProtobufBlockRecord>(key, &permit).await?;
+        let block = project_block(record.0, PoolSelection::ALL_SHIELDED, nullifiers);
+        if !nullifiers && self.pq_compact_active_at(block.height as u32) {
+            let full = match full {
+                Some(full) => full,
+                None => full_block_for(self.backend.as_ref(), &block).await?,
+            };
+            return overlay_transparent(block, full, TransparentOverlay::PQ_ONLY, permit).await;
+        }
+        Ok(block)
+    }
+
+    /// The block that `key` names, as `T`, plus the full block handle when it was fetched from the
+    /// node above the visible tip.
     ///
     /// A height above the visible tip comes from the node, as lightwalletd serves a block that
     /// is not in its cache. A stale head source does not stop this: the block comes from the
@@ -53,19 +82,19 @@ impl CompactService {
     /// a hash included, comes from the volatile head or the index.
     async fn block_as<T: StoredBlock + Send + 'static>(
         &self,
-        request: proto::BlockId,
-    ) -> Result<T, Status> {
+        key: BlockKey,
+        permit: &WorkPermit,
+    ) -> Result<(T, Option<BlockHandle>), Status> {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
-        match BlockKey::try_from(request)? {
+        match key {
             BlockKey::Height(height)
                 if snapshot.visible_tip.is_none_or(|tip| height > tip.height) =>
             {
-                node_record(self.backend.as_ref(), height)
-                    .await
-                    .map(|record| T::from_record(&record))
+                let (record, full) = node_block(self.backend.as_ref(), height, permit).await?;
+                Ok((T::from_record(&record), Some(full)))
             }
-            key => self.indexed_record_as(&snapshot, key).await,
+            key => Ok((self.indexed_record_as(&snapshot, key, permit).await?, None)),
         }
     }
 
@@ -75,19 +104,28 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<EncodedCompactBlock>, Status> {
-        let pools = PoolSelection::from_range_request(&request.pool_types, nullifiers)?;
-        if pools.transparent {
+        let pools = PoolSelection::from_range_request(
+            &request.pool_types,
+            nullifiers,
+            self.pq_compact_support,
+        )?;
+        let (start, end) = range_heights(&request)?;
+        if self.range_needs_full_blocks(pools, start, end) {
             return Ok(Box::pin(
                 self.range(request, nullifiers).await?.map(|block| block.map(Into::into)),
             ));
         }
         if !nullifiers && pools.is_all() {
-            return self.range_as(request, |record: EncodedBlockRecord| Ok(record.block)).await;
+            return self
+                .range_as(request, |record: EncodedBlockRecord| Ok(record.block))
+                .await
+                .map(|(stream, _)| stream);
         }
         self.range_as(request, move |record: EncodedBlockRecord| {
             pools.project_encoded_block(&record.block, nullifiers)
         })
         .await
+        .map(|(stream, _)| stream)
     }
 
     /// Streams decoded blocks with the requested pool/nullifier projection.
@@ -96,38 +134,41 @@ impl CompactService {
         request: proto::BlockRange,
         nullifiers: bool,
     ) -> Result<RpcStream<proto::CompactBlock>, Status> {
-        let pools = PoolSelection::from_range_request(&request.pool_types, nullifiers)?;
-        let blocks = self
+        let pools = PoolSelection::from_range_request(
+            &request.pool_types,
+            nullifiers,
+            self.pq_compact_support,
+        )?;
+        let (start, end) = range_heights(&request)?;
+        let (blocks, permit) = self
             .range_as(request, move |record: ProtobufBlockRecord| {
                 Ok(project_block(record.0, pools, nullifiers))
             })
             .await?;
-        if !pools.transparent {
+        if !self.range_needs_full_blocks(pools, start, end) {
             return Ok(blocks);
         }
         let backend = Arc::clone(&self.backend);
+        let nu8 = self.nu8_activation_height();
         let mut failed = false;
-        // Transparent data is deliberately fetched on demand, outside the compact index.
-        // Obviously this is extremely slow. Transparent scanning is not a recommended use case.
+        // Transparent and PQ compact data is deliberately fetched on demand, outside the compact
+        // index. Obviously this is extremely slow. Transparent scanning is not a recommended use
+        // case.
         Ok(Box::pin(
             blocks
                 .then(move |block| {
                     let backend = Arc::clone(&backend);
+                    let permit = permit.clone();
                     async move {
-                        let mut block = block?;
-                        let hash = block::Hash(
-                            block
-                                .hash
-                                .as_slice()
-                                .try_into()
-                                .map_err(|_| Status::internal("invalid compact block hash"))?,
+                        let block = block?;
+                        let overlay = pools.transparent_overlay(
+                            nu8.is_some_and(|height| (block.height as u32) >= height),
                         );
-                        let full = backend
-                            .block(hash)
-                            .await?
-                            .ok_or_else(|| reorganized(block.height as u32))?;
-                        add_transparent_txs(&mut block, full.view().transactions());
-                        Ok(block)
+                        if overlay.is_empty() {
+                            return Ok(block);
+                        }
+                        let full = full_block_for(backend.as_ref(), &block).await?;
+                        overlay_transparent(block, full, overlay, permit).await
                     }
                 })
                 // A failed fetch does not stop the next fetch. Stop the stream at its first
@@ -142,11 +183,21 @@ impl CompactService {
         ))
     }
 
+    fn pq_compact_active_at(&self, height: u32) -> bool {
+        self.pq_compact_support && self.nu8_activation_height().is_some_and(|nu8| height >= nu8)
+    }
+
+    fn range_needs_full_blocks(&self, pools: PoolSelection, start: u32, end: u32) -> bool {
+        pools.transparent
+            || (pools.pq_transparent
+                && self.nu8_activation_height().is_some_and(|nu8| start.max(end) >= nu8))
+    }
+
     async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(
         &self,
         request: proto::BlockRange,
         project: impl Fn(T) -> Result<B, Status> + Send + 'static,
-    ) -> Result<RpcStream<B>, Status> {
+    ) -> Result<(RpcStream<B>, WorkPermit), Status> {
         let (start, end) = range_heights(&request)?;
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
@@ -166,20 +217,21 @@ impl CompactService {
             return Err(Status::unavailable("canonical head source is stale"));
         }
         let permit = self.work_limit(WorkClass::Ranges).admit().await?;
+        let stream_permit = permit.clone();
         let index = Arc::clone(&self.index);
         let ascending = start <= end;
         let durable_tip = snapshot.durable_tip.map(|tip| tip.height);
         let mut cursor = Some(start);
         // Bound active streams so large ranges do not all compete for throughput.
-        // The permit lasts until the response stream is dropped, including transport
-        // backpressure. Each stream buffers one chunk; its LMDB transaction ends
-        // with its index snapshot, before yielding to the transport.
+        // The permit lasts until the response stream and any detached overlay tasks
+        // are dropped, including transport backpressure. Each stream buffers one chunk;
+        // its LMDB transaction ends with its index snapshot, before yielding to the transport.
         let mut records = Vec::<T>::new().into_iter();
         // (hash, previous_hash) of the last record sent; every chunk must chain onto it.
         let mut last: Option<(block::Hash, block::Hash)> = None;
-        Ok(Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
+        let stream: RpcStream<B> = Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
             loop {
-                let _ = &permit;
+                let _ = &stream_permit;
                 if let Some(record) = records.next() {
                     last = Some((record.hash(), record.previous_hash()));
                     let block = project(record);
@@ -248,8 +300,38 @@ impl CompactService {
                 });
                 records = chunk.into_iter();
             }
-        }))))
+        })));
+        Ok((stream, permit))
     }
+}
+
+async fn full_block_for(
+    backend: &dyn StateBackend,
+    block: &proto::CompactBlock,
+) -> Result<BlockHandle, Status> {
+    let hash = block::Hash(
+        block
+            .hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| Status::internal("invalid compact block hash"))?,
+    );
+    backend.block(hash).await?.ok_or_else(|| reorganized(block.height as u32))
+}
+
+async fn overlay_transparent(
+    mut block: proto::CompactBlock,
+    full: BlockHandle,
+    overlay: TransparentOverlay,
+    permit: WorkPermit,
+) -> Result<proto::CompactBlock, Status> {
+    permit
+        .into_spawn_blocking(move || {
+            add_transparent_txs(&mut block, full.view().transactions(), overlay)?;
+            Ok::<_, Status>(block)
+        })
+        .await
+        .map_err(|error| Status::internal(format!("transparent overlay failed: {error}")))?
 }
 
 fn range_heights(request: &proto::BlockRange) -> Result<(u32, u32), Status> {

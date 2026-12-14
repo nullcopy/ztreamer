@@ -515,3 +515,437 @@ async fn pq_transparent_pool_type_is_unimplemented_on_range_and_mempool_and_stri
         );
     }
 }
+
+#[tokio::test]
+async fn pq_compact_support_serves_on_demand_pq_data_from_nu8_onward() {
+    use std::{
+        collections::{BTreeMap, HashMap, HashSet},
+        ops::RangeInclusive,
+        sync::Mutex,
+    };
+
+    use sapling_crypto::Node as SaplingNode;
+    use zakura_chain::{
+        amount::{Amount, NegativeAllowed, NonNegative},
+        ironwood,
+        parameters::{
+            Network, NetworkUpgrade,
+            testnet::{ConfiguredActivationHeights, RegtestParameters},
+        },
+        serialization::ZcashSerialize as _,
+        subtree::NoteCommitmentSubtreeIndex,
+        transaction::{
+            self, LockTime, Transaction, UnminedTx,
+            v7::{V7Fields, ValueDeltas},
+        },
+        transparent,
+    };
+    use ztreamer_backend::{
+        AddressUtxo, BackendError, MinedTransaction, StandardFee, Submission, Subtrees,
+        TransparentAddress,
+    };
+
+    struct PqChainBackend {
+        network: Network,
+        blocks_by_hash: HashMap<block::Hash, BlockHandle>,
+        blocks_by_height: BTreeMap<block::Height, (BlockHandle, TreeState)>,
+        mempool: Vec<UnminedTx>,
+        fetched_hashes: Arc<Mutex<Vec<block::Hash>>>,
+    }
+
+    #[tonic::async_trait]
+    impl StateBackend for PqChainBackend {
+        fn network(&self) -> Network {
+            self.network.clone()
+        }
+        async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
+            Ok(self.blocks_by_height.keys().next_back().copied())
+        }
+        async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
+            self.fetched_hashes.lock().unwrap().push(hash);
+            Ok(self.blocks_by_hash.get(&hash).cloned())
+        }
+        async fn block_at_height(
+            &self,
+            height: block::Height,
+        ) -> Result<Option<BlockHandle>, BackendError> {
+            Ok(self.blocks_by_height.get(&height).map(|(block, _)| block.clone()))
+        }
+        async fn transaction(
+            &self,
+            _hash: transaction::Hash,
+        ) -> Result<Option<MinedTransaction>, BackendError> {
+            Ok(None)
+        }
+        async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
+            Ok(self
+                .blocks_by_height
+                .values()
+                .find(|(block, _)| block.hash() == hash)
+                .map(|(_, trees)| trees.clone())
+                .unwrap_or_default())
+        }
+        async fn sapling_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<SaplingNode>, BackendError> {
+            EmptyChain.sapling_subtrees(start, limit).await
+        }
+        async fn orchard_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<orchard::tree::Node>, BackendError> {
+            EmptyChain.orchard_subtrees(start, limit).await
+        }
+        async fn ironwood_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<ironwood::tree::Node>, BackendError> {
+            EmptyChain.ironwood_subtrees(start, limit).await
+        }
+        async fn address_transaction_ids(
+            &self,
+            address: TransparentAddress,
+            heights: RangeInclusive<block::Height>,
+        ) -> Result<Vec<transaction::Hash>, BackendError> {
+            EmptyChain.address_transaction_ids(address, heights).await
+        }
+        async fn address_balance(
+            &self,
+            addresses: HashSet<TransparentAddress>,
+        ) -> Result<Amount<NonNegative>, BackendError> {
+            EmptyChain.address_balance(addresses).await
+        }
+        async fn address_utxos(
+            &self,
+            addresses: HashSet<TransparentAddress>,
+        ) -> Result<Vec<AddressUtxo>, BackendError> {
+            EmptyChain.address_utxos(addresses).await
+        }
+        async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError> {
+            Ok(self.mempool.clone())
+        }
+        async fn submit_transaction(
+            &self,
+            transaction: Transaction,
+        ) -> Result<Submission, BackendError> {
+            EmptyChain.submit_transaction(transaction).await
+        }
+        async fn standard_fee(&self) -> Result<StandardFee, BackendError> {
+            EmptyChain.standard_fee().await
+        }
+    }
+
+    let make_pq_tx = |prevout_byte: u8, commitment_byte: u8, value: u64, fee: i64| {
+        Arc::new(Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: block::Height(0),
+            inputs: vec![transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: transaction::Hash([prevout_byte ^ 0xff; 32]),
+                    index: 0,
+                },
+                unlock_script: transparent::Script::new(&[0x51]),
+                sequence: u32::MAX,
+            }],
+            outputs: vec![transparent::Output {
+                value: 1_000_u64.try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: Amount::<NegativeAllowed>::try_from(fee).unwrap(),
+                    fee: Amount::<NegativeAllowed>::try_from(-fee).unwrap(),
+                    ..ValueDeltas::default()
+                },
+                pq_inputs: vec![transparent::PqInput {
+                    outpoint: transparent::OutPoint {
+                        hash: transaction::Hash([prevout_byte; 32]),
+                        index: 2,
+                    },
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[0x01]),
+                }],
+                pq_outputs: vec![transparent::PqOutput {
+                    value: value.try_into().unwrap(),
+                    lock: transparent::PqLock {
+                        parameters: transparent::PqParameters::Bonsai,
+                        commitment: [commitment_byte; transparent::PQ_COMMITMENT_BYTES],
+                    },
+                }],
+                ..V7Fields::default()
+            }),
+        })
+    };
+
+    let mut chain = Vec::new();
+    grow_chain(&mut chain, 5, 0);
+    let tx_h3 = make_pq_tx(0x31, 0x32, 30_000, 10_000);
+    let tx_h4 = make_pq_tx(0x41, 0x42, 40_000, 15_000);
+    let tx_h5 = make_pq_tx(0x51, 0x52, 50_000, 20_000);
+    let tx_mempool = make_pq_tx(0x61, 0x62, 60_000, 25_000);
+    chain[3].transactions.push(Arc::clone(&tx_h3));
+    chain[4].transactions.push(Arc::clone(&tx_h4));
+    chain[5].transactions.push(Arc::clone(&tx_h5));
+
+    let chain: Vec<Arc<Block>> = chain.into_iter().map(Arc::new).collect();
+    let records: Vec<CompactBlockRecord> = chain
+        .iter()
+        .map(|block| {
+            let raw = RawIndexBlock::try_from(block.as_ref()).unwrap();
+            parse_block(&raw).unwrap().into_record(TreeSizes::default()).unwrap()
+        })
+        .collect();
+
+    // NU8 activates at height 3 on this regtest network; blocks 0..=4 are indexed, 5 is above tip.
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            nu5: Some(1),
+            nu6: Some(1),
+            nu6_1: Some(1),
+            nu6_2: Some(1),
+            nu6_3: Some(1),
+            nu7: Some(2),
+            nu8: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let fetched_hashes = Arc::new(Mutex::new(Vec::new()));
+    let backend = PqChainBackend {
+        network,
+        blocks_by_hash: chain
+            .iter()
+            .map(|block| (block.hash(), BlockHandle::from(Arc::clone(block))))
+            .collect(),
+        blocks_by_height: chain
+            .iter()
+            .enumerate()
+            .map(|(height, block)| {
+                (
+                    block::Height(height as u32),
+                    (BlockHandle::from(Arc::clone(block)), TreeState::default()),
+                )
+            })
+            .collect(),
+        mempool: vec![UnminedTx::from(Arc::clone(&tx_mempool))],
+        fetched_hashes: Arc::clone(&fetched_hashes),
+    };
+
+    let ctx = EphemeralService::with_backend(&records[..5], None, backend).await;
+    let enabled = ctx.service.clone().with_pq_compact_support(true);
+    let disabled = ctx.service.clone();
+
+    assert!(enabled.lightd_info().pq_compact_support);
+    assert!(!disabled.lightd_info().pq_compact_support);
+
+    // Pre-NU8 GetBlock does not touch backend.block(hash).
+    let pre_nu8 =
+        enabled.get_block(at_height(2)).await.unwrap().into_inner().into_decoded().unwrap();
+    assert!(pre_nu8.vtx.is_empty());
+    assert!(fetched_hashes.lock().unwrap().is_empty());
+
+    // Indexed post-NU8 GetBlock (by height and by hash) overlays pqVin/pqVout on demand.
+    for request in
+        [at_height(3), Request::new(proto::BlockId { height: 0, hash: chain[3].hash().0.to_vec() })]
+    {
+        fetched_hashes.lock().unwrap().clear();
+        let block = enabled.get_block(request).await.unwrap().into_inner().into_decoded().unwrap();
+        assert_eq!(fetched_hashes.lock().unwrap().as_slice(), &[chain[3].hash()]);
+        assert_eq!(block.vtx.len(), 1);
+        assert_eq!(
+            block.vtx[0],
+            proto::CompactTx {
+                index: 1,
+                txid: tx_h3.hash().0.to_vec(),
+                fee: 10_000,
+                pq_vin: vec![proto::CompactTxIn { prevout_txid: vec![0x31; 32], prevout_index: 2 }],
+                pq_vout: vec![proto::CompactPqTxOut {
+                    value: 30_000,
+                    format: 0,
+                    scheme: 1,
+                    commitment: vec![0x32; 32],
+                    index: 1,
+                }],
+                ..Default::default()
+            }
+        );
+    }
+
+    // Above-tip post-NU8 GetBlock overlays pqVin/pqVout directly from the node block without a
+    // second backend.block(hash) call.
+    fetched_hashes.lock().unwrap().clear();
+    let above_tip =
+        enabled.get_block(at_height(5)).await.unwrap().into_inner().into_decoded().unwrap();
+    assert!(fetched_hashes.lock().unwrap().is_empty());
+    assert_eq!(above_tip.vtx.len(), 1);
+    assert_eq!(above_tip.vtx[0].txid, tx_h5.hash().0.to_vec());
+    assert_eq!(above_tip.vtx[0].fee, 20_000);
+    assert_eq!(above_tip.vtx[0].pq_vout[0].index, 1);
+    assert_eq!(above_tip.vtx[0].pq_vout[0].value, 50_000);
+
+    // GetBlockNullifiers and disabled GetBlock never fetch full blocks or attach PQ data.
+    fetched_hashes.lock().unwrap().clear();
+    let nullifiers_block = enabled
+        .get_block_nullifiers(at_height(3))
+        .await
+        .unwrap()
+        .into_inner()
+        .into_decoded()
+        .unwrap();
+    assert!(nullifiers_block.vtx.is_empty());
+    let disabled_block =
+        disabled.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
+    assert!(disabled_block.vtx.is_empty());
+    assert!(fetched_hashes.lock().unwrap().is_empty());
+
+    // Pre-NU8 GetBlockRange with PQ_TRANSPARENT skips full-block fetches completely.
+    let mut pre_range = range(0, 2);
+    pre_range.pool_types = vec![proto::PoolType::PqTransparent as i32];
+    let pre_blocks: Vec<proto::CompactBlock> = enabled
+        .get_block_range(Request::new(pre_range))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|block| block.unwrap().into_decoded().unwrap())
+        .collect()
+        .await;
+    assert_eq!(pre_blocks.len(), 3);
+    assert!(fetched_hashes.lock().unwrap().is_empty());
+
+    // Cross-NU8 GetBlockRange (ascending and descending) fetches full blocks ONLY for heights >= 3.
+    for (start, end, expected_fetched) in [
+        (1, 4, vec![chain[3].hash(), chain[4].hash()]),
+        (4, 1, vec![chain[4].hash(), chain[3].hash()]),
+    ] {
+        fetched_hashes.lock().unwrap().clear();
+        let mut req = range(start, end);
+        req.pool_types = vec![proto::PoolType::PqTransparent as i32];
+        let blocks: Vec<proto::CompactBlock> = enabled
+            .get_block_range(Request::new(req))
+            .await
+            .unwrap()
+            .into_inner()
+            .map(|block| block.unwrap().into_decoded().unwrap())
+            .collect()
+            .await;
+        assert_eq!(*fetched_hashes.lock().unwrap(), expected_fetched);
+        let h4 = blocks.iter().find(|block| block.height == 4).unwrap();
+        assert_eq!(h4.vtx.len(), 1);
+        assert!(h4.vtx[0].vin.is_empty() && h4.vtx[0].vout.is_empty());
+        assert_eq!(h4.vtx[0].pq_vout[0].value, 40_000);
+        assert_eq!(h4.vtx[0].pq_vout[0].index, 1);
+    }
+
+    // Combined TRANSPARENT + PQ_TRANSPARENT populates both sections on GetBlockRange.
+    let mut both_req = range(3, 3);
+    both_req.pool_types =
+        vec![proto::PoolType::Transparent as i32, proto::PoolType::PqTransparent as i32];
+    let both_blocks: Vec<proto::CompactBlock> = enabled
+        .get_block_range(Request::new(both_req))
+        .await
+        .unwrap()
+        .into_inner()
+        .map(|block| block.unwrap().into_decoded().unwrap())
+        .collect()
+        .await;
+    let tx = both_blocks[0].vtx.iter().find(|tx| tx.index == 1).unwrap();
+    assert_eq!(tx.vin.len(), 1);
+    assert_eq!(tx.vout.len(), 1);
+    assert_eq!(tx.pq_vin.len(), 1);
+    assert_eq!(tx.pq_vout.len(), 1);
+    assert_eq!(tx.pq_vout[0].index, 1);
+
+    // GetMempoolTx serves pqVin/pqVout when pq_compact_support is enabled.
+    let mempool_txs: Vec<proto::CompactTx> = CompactTxStreamer::get_mempool_tx(
+        &enabled,
+        Request::new(proto::GetMempoolTxRequest {
+            pool_types: vec![proto::PoolType::PqTransparent as i32],
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .into_inner()
+    .map(Result::unwrap)
+    .collect()
+    .await;
+    assert_eq!(
+        mempool_txs,
+        vec![proto::CompactTx {
+            txid: tx_mempool.hash().0.to_vec(),
+            fee: 25_000,
+            pq_vin: vec![proto::CompactTxIn { prevout_txid: vec![0x61; 32], prevout_index: 2 }],
+            pq_vout: vec![proto::CompactPqTxOut {
+                value: 60_000,
+                format: 0,
+                scheme: 1,
+                commitment: vec![0x62; 32],
+                index: 1,
+            }],
+            ..Default::default()
+        }]
+    );
+
+    // Sanity check: transaction bytes serialize cleanly (ensuring the test vector is valid wire).
+    assert!(!tx_mempool.zcash_serialize_to_vec().unwrap().is_empty());
+
+    // UnaryBlock limit = 1 succeeds on the post-NU8 PQ GetBlock path (no double permit acquire).
+    let single_slot = enabled
+        .clone()
+        .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)));
+    let single_block =
+        single_slot.get_block(at_height(3)).await.unwrap().into_inner().into_decoded().unwrap();
+    assert_eq!(single_block.vtx.len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unary_block_lookups_enforce_shared_work_admission() {
+    let ctx = EphemeralService::sealed_through(5).await;
+    let service = ctx
+        .service
+        .with_work_limits(crate::WorkLimits::default().with_unary_block(NonZeroUsize::new(1)))
+        .with_pq_compact_support(true);
+    let _held = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
+
+    // Malformed BlockId values fail immediately with INVALID_ARGUMENT without queuing.
+    let started = tokio::time::Instant::now();
+    for bad in [
+        proto::BlockId { height: 0, hash: vec![0xaa; 64] },
+        proto::BlockId { height: u64::MAX, hash: Vec::new() },
+    ] {
+        assert_eq!(
+            service.get_block(Request::new(bad.clone())).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service.get_block_nullifiers(Request::new(bad.clone())).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        assert_eq!(
+            service.block(bad, false).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    for result in
+        [service.get_block(at_height(3)).await, service.get_block_nullifiers(at_height(3)).await]
+    {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("unary-block"), "{}", error.message());
+    }
+}

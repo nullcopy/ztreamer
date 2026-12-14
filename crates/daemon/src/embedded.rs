@@ -314,6 +314,7 @@ mod tests {
                 tls: None,
                 metrics_listen: free_addr(),
                 ping_very_insecure: false,
+                pq_compact_support: false,
                 limits: GrpcLimits::default(),
                 caches: crate::CacheConfig::default(),
                 readiness: ReadinessConfig::default(),
