@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-service"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -26,12 +26,12 @@ tonic = "0.14.6"
 tracing = "0.1"
 zakura-chain.workspace = true
 zakura-rpc.workspace = true
-ztreamer-backend = { path = "../backend", version = "0.4.3-nu8" }
-ztreamer-chain = { path = "../chain", version = "0.4.3-nu8" }
-ztreamer-index = { path = "../index", version = "0.4.3-nu8" }
-ztreamer-protocol = { path = "../protocol", version = "0.4.3-nu8" }
-ztreamer-snapshot = { path = "../snapshot", version = "0.4.3-nu8" }
-ztreamer-sync = { path = "../sync", version = "0.4.3-nu8" }
+ztreamer-backend = { path = "../backend", version = "0.4.4" }
+ztreamer-chain = { path = "../chain", version = "0.4.4" }
+ztreamer-index = { path = "../index", version = "0.4.4" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.4" }
+ztreamer-snapshot = { path = "../snapshot", version = "0.4.4" }
+ztreamer-sync = { path = "../sync", version = "0.4.4" }
 
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }

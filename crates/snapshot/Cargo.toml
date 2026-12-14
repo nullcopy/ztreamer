@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-snapshot"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -23,8 +23,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 zakura-chain.workspace = true
-ztreamer-chain = { path = "../chain", version = "0.4.3-nu8" }
-ztreamer-protocol = { path = "../protocol", version = "0.4.3-nu8" }
+ztreamer-chain = { path = "../chain", version = "0.4.4" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.4" }
 
 [dev-dependencies]
 ztreamer-chain = { path = "../chain", features = ["test-utils"] }

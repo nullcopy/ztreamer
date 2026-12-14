@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-p2p"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -16,8 +16,8 @@ tokio-stream = "0.1"
 tonic = "0.14.6"
 tracing = "0.1"
 zakura-network.workspace = true
-ztreamer-protocol = { path = "../protocol", version = "0.4.3-nu8" }
-ztreamer-service = { path = "../service", version = "0.4.3-nu8" }
+ztreamer-protocol = { path = "../protocol", version = "0.4.4" }
+ztreamer-service = { path = "../service", version = "0.4.4" }
 
 [dev-dependencies]
 zakura-chain.workspace = true

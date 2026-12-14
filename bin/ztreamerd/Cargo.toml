@@ -1,6 +1,6 @@
 [package]
 name = "ztreamerd"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -24,11 +24,11 @@ hex = "0.4"
 tracing = "0.1"
 zakura-chain.workspace = true
 zeroize = "1"
-ztreamer-daemon = { path = "../../crates/daemon", version = "0.4.3-nu8" }
-ztreamer-index = { path = "../../crates/index", version = "0.4.3-nu8" }
-ztreamer-remote = { path = "../../crates/remote", version = "0.4.3-nu8" }
-ztreamer-replicator = { path = "../../crates/replicator", version = "0.4.3-nu8" }
-ztreamer-sync = { path = "../../crates/sync", version = "0.4.3-nu8" }
+ztreamer-daemon = { path = "../../crates/daemon", version = "0.4.4" }
+ztreamer-index = { path = "../../crates/index", version = "0.4.4" }
+ztreamer-remote = { path = "../../crates/remote", version = "0.4.4" }
+ztreamer-replicator = { path = "../../crates/replicator", version = "0.4.4" }
+ztreamer-sync = { path = "../../crates/sync", version = "0.4.4" }
 
 [dev-dependencies]
 serde_json = "1"

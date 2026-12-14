@@ -1,6 +1,6 @@
 [package]
 name = "ztreamer-embedded"
-version = "0.4.3-nu8"
+version = "0.4.4"
 edition.workspace = true
 repository.workspace = true
 license.workspace = true
@@ -25,11 +25,11 @@ zakura-node-services.workspace = true
 zakura-rpc.workspace = true
 zakura-state = { workspace = true, features = ["indexer"] }
 zakurad = { workspace = true, features = ["indexer"] }
-ztreamer-backend = { path = "../backend", version = "0.4.3-nu8" }
-ztreamer-chain = { path = "../chain", version = "0.4.3-nu8" }
-ztreamer-index = { path = "../index", version = "0.4.3-nu8" }
-ztreamer-service = { path = "../service", version = "0.4.3-nu8" }
-ztreamer-sync = { path = "../sync", version = "0.4.3-nu8" }
+ztreamer-backend = { path = "../backend", version = "0.4.4" }
+ztreamer-chain = { path = "../chain", version = "0.4.4" }
+ztreamer-index = { path = "../index", version = "0.4.4" }
+ztreamer-service = { path = "../service", version = "0.4.4" }
+ztreamer-sync = { path = "../sync", version = "0.4.4" }
 
 [dev-dependencies]
 tempfile = "3"
