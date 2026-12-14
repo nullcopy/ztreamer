@@ -26,17 +26,17 @@ all = { level = "warn", priority = -1 }
 blake3 = "1.8.7"
 ed25519-zebra = "4.2.0"
 tonic-reflection = "0.14.6"
-zakura-chain = "17.1.0"
-zakura-network = "20.0.0"
-zakura-rpc = "21.1.0"
-zakura-state = "20.1.0"
+zakura-chain = "17.2.0"
+zakura-network = "20.1.0"
+zakura-rpc = "22.0.0"
+zakura-state = "20.2.0"
 zakura-test = "4.1.0"
-zakurad = { package = "zakura", version = "1.9.3", default-features = false }
+zakurad = { package = "zakura", version = "1.10.0", default-features = false }
 zakura-node-services = "7.0.0"
 incrementalmerkletree = { version = "0.8.2", features = ["legacy-api"] }
-sapling-crypto = { version = "=7.0.0-alpha.8", package = "zakura-sapling-crypto" }
-pasta_curves = { version = "=7.0.0-alpha.8", package = "zakura-pasta-curves" }
-zcash_primitives = { version = "=7.0.0-alpha.8", package = "zakura-primitives" }
+sapling-crypto = { version = "=7.0.0-rc.1", package = "zakura-sapling-crypto" }
+pasta_curves = { version = "=7.0.0-rc.1", package = "zakura-pasta-curves" }
+zcash_primitives = { version = "=7.0.0-rc.1", package = "zakura-primitives" }
 
 [profile.ci-rust]
 inherits = "dev"

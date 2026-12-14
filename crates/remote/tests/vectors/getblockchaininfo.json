@@ -94,6 +94,31 @@
             "name": "NU6",
             "activationheight": 2726400,
             "status": "active"
+        },
+        "4dec4df0": {
+            "name": "NU6.1",
+            "activationheight": 3146400,
+            "status": "pending"
+        },
+        "5437f330": {
+            "name": "NU6.2",
+            "activationheight": 3364600,
+            "status": "pending"
+        },
+        "37a5165b": {
+            "name": "NU6.3",
+            "activationheight": 3428143,
+            "status": "pending"
+        },
+        "77190ad9": {
+            "name": "NU7",
+            "activationheight": 3543405,
+            "status": "pending"
+        },
+        "42e13092": {
+            "name": "NU8",
+            "activationheight": 3685000,
+            "status": "pending"
         }
     },
     "consensus": {
