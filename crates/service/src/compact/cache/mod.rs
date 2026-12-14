@@ -1,6 +1,7 @@
 //! Bounded, reorg-safe in-memory RPC caches and single-flight coalescing for
 //! [`CompactService`](super::CompactService).
 
+mod transaction;
 mod tree_state;
 
 use std::{
@@ -8,16 +9,28 @@ use std::{
     future::Future,
     hash::Hash,
     num::NonZeroUsize,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 use lru::LruCache;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError, watch};
 use zakura_chain::block as zblock;
 use ztreamer_index::index::SEAL_DEPTH;
 use ztreamer_sync::head::ServingSnapshot;
 
-pub(crate) use self::tree_state::{TreeStateCache, TreeStateSource};
+use super::work_limit::WORK_ADMISSION_TIMEOUT;
+
+pub(crate) use self::{
+    transaction::{BlockCheck, TransactionCache},
+    tree_state::{TreeStateCache, TreeStateSource},
+};
+
+/// Default byte budget for the finalized mined transaction cache (64 MiB).
+pub const DEFAULT_TX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Default entry capacity for the `GetTreeState` / `GetLatestTreeState` response cache
 /// (worst-case ~24–27 MiB when every entry carries active Sapling, Orchard, and Ironwood
@@ -28,31 +41,53 @@ pub const DEFAULT_TREE_STATE_CACHE_ENTRIES: usize = 4_096;
 /// Waiters joining an already-active key do not consume a permit.
 const MAX_IN_FLIGHT_LEADERS: usize = 256;
 
+/// Maximum number of distinct-key callers allowed to queue waiting for a leader slot before new
+/// distinct misses fail fast with [`FlightSaturated`].
+const MAX_WAITING_LEADERS: usize = 256;
+
 /// Threshold above which an empty [`SingleFlight`] map shrinks its bucket capacity.
 const SINGLE_FLIGHT_SHRINK_THRESHOLD: usize = 256;
 
 /// Target capacity when shrinking an empty [`SingleFlight`] map after a burst.
 const SINGLE_FLIGHT_SHRINK_CAPACITY: usize = 64;
 
+/// Error returned by [`SingleFlight::run`] when distinct-key miss admission is saturated or times
+/// out waiting for a leader slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FlightSaturated;
+
 /// Size limits for the in-memory RPC caches of [`CompactService`](super::CompactService).
 ///
-/// Setting an entry count to `0` disables that cache.
+/// Setting a byte budget or entry count to `0` disables that cache.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheConfig {
+    /// Byte budget for cached finalized mined transactions (`GetTransaction` and
+    /// `GetTaddressTransactions`).
+    pub tx_cache_bytes: usize,
     /// Maximum number of cached `TreeState` responses (`GetTreeState` and `GetLatestTreeState`).
     pub tree_state_entries: usize,
 }
 
 impl Default for CacheConfig {
     fn default() -> Self {
-        Self { tree_state_entries: DEFAULT_TREE_STATE_CACHE_ENTRIES }
+        Self {
+            tx_cache_bytes: DEFAULT_TX_CACHE_BYTES,
+            tree_state_entries: DEFAULT_TREE_STATE_CACHE_ENTRIES,
+        }
     }
 }
 
 impl CacheConfig {
     /// Disables every optional in-memory RPC cache.
     pub const fn disabled() -> Self {
-        Self { tree_state_entries: 0 }
+        Self { tx_cache_bytes: 0, tree_state_entries: 0 }
+    }
+
+    /// Sets the finalized mined transaction cache byte budget. `0` disables it.
+    #[must_use]
+    pub const fn with_tx_cache_bytes(mut self, bytes: usize) -> Self {
+        self.tx_cache_bytes = bytes;
+        self
     }
 
     /// Sets the maximum number of cached `TreeState` entries. `0` disables it.
@@ -115,26 +150,56 @@ impl FinalizedHeights {
 /// Cancel-safe single-flight coalescer keyed by `K`.
 ///
 /// Concurrent callers for the same key share one in-flight future. Distinct concurrent leaders are
-/// bounded by [`MAX_IN_FLIGHT_LEADERS`] so a burst of unique misses cannot create unbounded state;
-/// waiters joining an existing key do not consume a permit. If the leader is cancelled before
-/// finishing, its RAII guard drops the channel and removes the key so waiting callers wake up and
-/// retry.
+/// bounded by `max_leaders` and the queue waiting for a leader slot is bounded in both depth
+/// (`max_waiters`) and wait duration (`admit_timeout`), so a flood of unique misses fails fast
+/// instead of accumulating unbounded waiters. Callers joining an already-active key coalesce
+/// without consuming a leader slot (they add no backend work; aggregate parked requests are
+/// bounded by the transport). If the leader is cancelled before finishing, its RAII guard drops
+/// the channel and removes the key so waiting callers wake up and retry.
 #[derive(Debug)]
 pub(crate) struct SingleFlight<K, V> {
     in_flight: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
     leaders: Semaphore,
+    waiting: AtomicUsize,
+    max_waiters: usize,
+    admit_timeout: Duration,
 }
 
 impl<K, V> Default for SingleFlight<K, V> {
     fn default() -> Self {
-        Self {
-            in_flight: Mutex::new(HashMap::new()),
-            leaders: Semaphore::new(MAX_IN_FLIGHT_LEADERS),
-        }
+        Self::with_limits(MAX_IN_FLIGHT_LEADERS, MAX_WAITING_LEADERS, WORK_ADMISSION_TIMEOUT)
     }
 }
 
 impl<K, V> SingleFlight<K, V> {
+    pub(crate) fn with_limits(
+        max_leaders: usize,
+        max_waiters: usize,
+        admit_timeout: Duration,
+    ) -> Self {
+        Self {
+            in_flight: Mutex::new(HashMap::new()),
+            leaders: Semaphore::new(max_leaders),
+            waiting: AtomicUsize::new(0),
+            max_waiters,
+            admit_timeout,
+        }
+    }
+
+    async fn acquire_leader(&self) -> Result<SemaphorePermit<'_>, FlightSaturated> {
+        match self.leaders.try_acquire() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => return Err(FlightSaturated),
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let _waiter =
+            WaiterGuard::try_enter(&self.waiting, self.max_waiters).ok_or(FlightSaturated)?;
+        tokio::time::timeout(self.admit_timeout, self.leaders.acquire())
+            .await
+            .map_err(|_| FlightSaturated)?
+            .map_err(|_| FlightSaturated)
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<K, watch::Receiver<Option<V>>>> {
         self.in_flight.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -158,8 +223,10 @@ where
 {
     /// Runs `work` as the single leader for `key`, or waits for an existing leader's outcome.
     ///
-    /// If the leader is dropped before finishing, waiters retry by becoming the next leader.
-    pub(crate) async fn run<F, Fut>(&self, key: K, work: F) -> V
+    /// Fails with [`FlightSaturated`] when all leader slots and waiter slots are full, or when
+    /// waiting for a leader slot exceeds `admit_timeout`. If the leader is dropped before
+    /// finishing, waiters retry by becoming the next leader.
+    pub(crate) async fn run<F, Fut>(&self, key: K, work: F) -> Result<V, FlightSaturated>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V>,
@@ -168,12 +235,11 @@ where
             let existing = self.lock().get(&key).cloned();
             if let Some(mut rx) = existing {
                 if let Some(value) = wait_for_leader(&mut rx).await {
-                    return value;
+                    return Ok(value);
                 }
                 continue;
             }
-            let permit =
-                self.leaders.acquire().await.expect("single-flight semaphore never closes");
+            let permit = self.acquire_leader().await?;
             let role = {
                 let mut map = self.lock();
                 if let Some(rx) = map.get(&key) {
@@ -192,16 +258,44 @@ where
                 FlightRole::Leader(mut guard) => {
                     let value = work().await;
                     drop(permit);
-                    return guard.finish(value);
+                    return Ok(guard.finish(value));
                 }
                 FlightRole::Waiter(mut rx) => {
                     drop(permit);
                     if let Some(value) = wait_for_leader(&mut rx).await {
-                        return value;
+                        return Ok(value);
                     }
                 }
             }
         }
+    }
+}
+
+struct WaiterGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl<'a> WaiterGuard<'a> {
+    fn try_enter(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        while current < limit {
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self { counter }),
+                Err(observed) => current = observed,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -5,7 +5,7 @@ use zakura_chain::{block, parameters::GENESIS_PREVIOUS_BLOCK_HASH};
 use super::IndexError;
 use ztreamer_chain::codec::TreeSizes;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 /// References a block by hash and height.
 pub struct BlockId {
     pub height: u32,

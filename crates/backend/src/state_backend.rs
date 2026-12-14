@@ -13,6 +13,7 @@ use zakura_chain::{
     block, ironwood, orchard,
     parameters::Network,
     sapling,
+    serialization::ZcashSerialize as _,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
     transaction::{self, Transaction, UnminedTx},
 };
@@ -54,6 +55,25 @@ pub trait StateBackend: Send + Sync + 'static {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError>;
+
+    /// A consensus-serialized mined transaction by id. `None` when it is not in the best chain.
+    ///
+    /// Backends that receive serialized bytes from a node can override this to verify the id
+    /// without re-serializing the decoded transaction, and to attach the containing block hash.
+    async fn raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        self.transaction(hash)
+            .await?
+            .map(|mined| {
+                let data = mined.transaction.zcash_serialize_to_vec().map_err(|error| {
+                    BackendError::Unexpected(format!("transaction does not serialize: {error}"))
+                })?;
+                Ok(RawMinedTransaction { data, height: mined.height, block_hash: None })
+            })
+            .transpose()
+    }
 
     /// The commitment trees at the block with this hash.
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError>;
@@ -141,6 +161,17 @@ pub struct MinedTransaction {
     pub transaction: TransactionHandle,
     /// The height of the block that holds it.
     pub height: block::Height,
+}
+
+/// A serialized transaction in the best chain, its mined height, and optionally its block hash.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RawMinedTransaction {
+    /// The consensus-serialized transaction bytes.
+    pub data: Vec<u8>,
+    /// The height of the block that holds it.
+    pub height: block::Height,
+    /// The hash of the block that holds it, when the backend knows it without an extra read.
+    pub block_hash: Option<block::Hash>,
 }
 
 /// The three note commitment trees at one block. A tree is `None` when the pool was not active

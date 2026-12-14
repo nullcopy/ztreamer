@@ -5,7 +5,7 @@
 
 use std::sync::LazyLock;
 
-use metrics::{Counter, counter, describe_counter};
+use metrics::{Counter, Gauge, counter, describe_counter, describe_gauge, gauge};
 
 const WORK_REJECTED: &str = "ztreamer.service.work.rejected";
 const WORK_REJECTED_HELP: &str =
@@ -20,12 +20,16 @@ const CACHE_MISSES_HELP: &str = "In-memory RPC cache misses.";
 const CACHE_EVICTIONS: &str = "ztreamer.service.cache.evictions";
 const CACHE_EVICTIONS_HELP: &str = "Entries evicted from in-memory RPC caches.";
 
+const CACHE_BYTES: &str = "ztreamer.service.cache.bytes";
+const CACHE_BYTES_HELP: &str = "Accounted bytes held by byte-budgeted in-memory RPC caches.";
+
 /// Gives the help text of each metric to the recorder. Each constructor of handles forces it.
 static DESCRIBE: LazyLock<()> = LazyLock::new(|| {
     describe_counter!(WORK_REJECTED, WORK_REJECTED_HELP);
     describe_counter!(CACHE_HITS, CACHE_HITS_HELP);
     describe_counter!(CACHE_MISSES, CACHE_MISSES_HELP);
     describe_counter!(CACHE_EVICTIONS, CACHE_EVICTIONS_HELP);
+    describe_gauge!(CACHE_BYTES, CACHE_BYTES_HELP);
 });
 
 /// The metric handle of one [`WorkLimit`](crate::compact::work_limit::WorkLimit).
@@ -53,6 +57,7 @@ pub(crate) struct CacheMetrics {
     hits: Counter,
     misses: Counter,
     evictions: Counter,
+    bytes: Gauge,
 }
 
 impl CacheMetrics {
@@ -63,6 +68,7 @@ impl CacheMetrics {
             hits: counter!(CACHE_HITS, "cache" => cache),
             misses: counter!(CACHE_MISSES, "cache" => cache),
             evictions: counter!(CACHE_EVICTIONS, "cache" => cache),
+            bytes: gauge!(CACHE_BYTES, "cache" => cache),
         }
     }
 
@@ -81,5 +87,10 @@ impl CacheMetrics {
         if count > 0 {
             self.evictions.increment(count);
         }
+    }
+
+    /// Records the current accounted byte size of the cache.
+    pub(crate) fn set_bytes(&self, bytes: usize) {
+        self.bytes.set(bytes as f64);
     }
 }

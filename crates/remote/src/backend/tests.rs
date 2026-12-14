@@ -185,6 +185,44 @@ async fn transaction_parses_the_verbose_answer() {
     assert!(matches!(error, BackendError::Unexpected(_)), "{error}");
 }
 
+#[tokio::test]
+async fn raw_transaction_verifies_bytes_and_rejects_mismatches_trailing_and_oversize() {
+    let block = block_1();
+    let coinbase = block.transactions[0].clone();
+    let id = coinbase.hash();
+    let valid_object = transaction_object(&coinbase, Some(block::Height(1)));
+    let expected_bytes = hex::decode(valid_object["hex"].as_str().unwrap()).unwrap();
+
+    // Happy path returns verified raw bytes and height; mismatched txid is refused.
+    let valid_mock = mainnet(1, move |_, _| Reply::Result(valid_object.clone())).await;
+    let valid_backend = backend(&valid_mock).await;
+    let found = valid_backend.raw_transaction(id).await.unwrap().unwrap();
+    assert_eq!(found.height, block::Height(1));
+    assert_eq!(found.data, expected_bytes);
+    let wrong_id = valid_backend.raw_transaction(transaction::Hash([1; 32])).await.unwrap_err();
+    assert!(matches!(&wrong_id, BackendError::Unexpected(_)), "{wrong_id}");
+
+    // Trailing bytes after a valid transaction are refused.
+    let mut trailing = transaction_object(&coinbase, Some(block::Height(1)));
+    let hex_with_trailing = format!("{}deadbeef", trailing["hex"].as_str().unwrap());
+    trailing["hex"] = Value::String(hex_with_trailing);
+    let trailing_mock = mainnet(1, move |_, _| Reply::Result(trailing.clone())).await;
+    let trailing_backend = backend(&trailing_mock).await;
+    let error = trailing_backend.raw_transaction(id).await.unwrap_err();
+    assert!(matches!(&error, BackendError::Unexpected(msg) if msg.contains("trailing")), "{error}");
+
+    // Oversized payloads (> 2,000,000 bytes) are rejected before decoding.
+    let mut oversized = transaction_object(&coinbase, Some(block::Height(1)));
+    oversized["hex"] = Value::String("00".repeat(2_000_001));
+    let oversized_mock = mainnet(1, move |_, _| Reply::Result(oversized.clone())).await;
+    let oversized_backend = backend(&oversized_mock).await;
+    let error = oversized_backend.raw_transaction(id).await.unwrap_err();
+    assert!(
+        matches!(&error, BackendError::Unexpected(msg) if msg.contains("oversized")),
+        "{error}"
+    );
+}
+
 /// The verbose `getrawtransaction` answer for `transaction`, mined at `height` or in the
 /// mempool.
 fn transaction_object(transaction: &Arc<Transaction>, height: Option<block::Height>) -> Value {

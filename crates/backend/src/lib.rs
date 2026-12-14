@@ -22,8 +22,8 @@ mod utxo;
 
 pub use error::BackendError;
 pub use state_backend::{
-    BlockHandle, MinedTransaction, StandardFee, StateBackend, Subtrees, TransactionHandle,
-    TreeState,
+    BlockHandle, MinedTransaction, RawMinedTransaction, StandardFee, StateBackend, Subtrees,
+    TransactionHandle, TreeState,
 };
 pub use submission::{Rejection, Submission};
 pub use transparent_address::{ParseTransparentAddressError, PqLock, TransparentAddress};

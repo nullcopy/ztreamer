@@ -160,6 +160,9 @@ impl TreeStateCache {
                 Ok(state)
             })
             .await
+            .map_err(|_| {
+                Status::unavailable("too many concurrent tree-state requests; retry shortly")
+            })?
     }
 
     fn lock_by_hash(&self) -> MutexGuard<'_, Option<LruCache<block::Hash, CachedTreeState>>> {

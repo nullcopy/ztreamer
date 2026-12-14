@@ -23,8 +23,8 @@ use zakura_rpc::{
 };
 use zakura_state::HashOrHeight;
 use ztreamer_backend::{
-    AddressUtxo, BackendError, BlockHandle, MinedTransaction, Rejection, StandardFee, StateBackend,
-    Submission, Subtrees, TransparentAddress, TreeState,
+    AddressUtxo, BackendError, BlockHandle, MinedTransaction, RawMinedTransaction, Rejection,
+    StandardFee, StateBackend, Submission, Subtrees, TransparentAddress, TreeState,
 };
 
 use super::{
@@ -94,6 +94,21 @@ impl StateBackend for RemoteBackend {
         };
         let transaction = Arc::new(fetched.decode().await?);
         Ok(Some(MinedTransaction { transaction: transaction.into(), height }))
+    }
+
+    async fn raw_transaction(
+        &self,
+        hash: transaction::Hash,
+    ) -> Result<Option<RawMinedTransaction>, BackendError> {
+        let Some(fetched) = self.fetch_transaction(hash).await? else {
+            return Ok(None);
+        };
+        let Some(height) = fetched.height() else {
+            return Ok(None);
+        };
+        let block_hash = fetched.block_hash();
+        let data = fetched.verify_raw().await?;
+        Ok(Some(RawMinedTransaction { data, height, block_hash }))
     }
 
     async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {

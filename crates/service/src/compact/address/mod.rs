@@ -55,7 +55,12 @@ impl CompactService {
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
             for hash in transactions {
-                match service.mined_transaction(hash).await {
+                let outcome = tokio::select! {
+                    biased;
+                    () = sender.closed() => return,
+                    outcome = service.mined_transaction(hash) => outcome,
+                };
+                match outcome {
                     Ok(Some(transaction)) => {
                         if sender.send(Ok(transaction)).await.is_err() {
                             return;
