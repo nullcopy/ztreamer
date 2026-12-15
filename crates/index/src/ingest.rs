@@ -143,8 +143,8 @@ impl OrderedBuilder {
     }
 
     /// Builds a [`WriteBatch`], leaving gaps and depth-0..9 blocks pending.
-    /// The first record must fit the byte target. An open sealable range can run past it,
-    /// up to the pending byte limit. Packing a range uses a separate buffer.
+    /// The first record and an open sealable range may exceed a positive byte target.
+    /// The pending byte limit still applies. Packing a range uses a separate buffer.
     pub fn build_batch(
         &mut self,
         durable_through: Option<u32>,
@@ -170,10 +170,14 @@ impl OrderedBuilder {
             if durable_through.is_none_or(|height| block.height > height) {
                 break;
             }
-            if batch_bytes.checked_add(*bytes).ok_or(IngestError::Overflow)? > max_batch_bytes {
-                if records.is_empty() {
-                    return Err(IngestError::BatchBytes { limit: max_batch_bytes });
-                }
+            if max_batch_bytes == 0 {
+                return Err(IngestError::BatchBytes { limit: max_batch_bytes });
+            }
+            // The pending budget already covers the first record. Refusing it here
+            // would leave every subsequent batch stuck at the same height.
+            if !records.is_empty()
+                && batch_bytes.checked_add(*bytes).ok_or(IngestError::Overflow)? > max_batch_bytes
+            {
                 let range_end = block
                     .height
                     .checked_add(RANGE_SIZE - 1 - block.height % RANGE_SIZE)
@@ -310,10 +314,27 @@ mod tests {
         assert_eq!(batch.records.len(), RANGE_SIZE as usize);
         assert_eq!(builder.ready_bytes(), bytes);
         assert!(matches!(
-            builder.build_batch(Some(RANGE_SIZE), None, bytes - 1),
+            builder.build_batch(Some(RANGE_SIZE), None, 0),
             Err(IngestError::BatchBytes { .. })
         ));
         assert_eq!(builder.ready_bytes(), bytes);
+    }
+
+    #[test]
+    fn small_targets_make_progress_one_record_at_a_time() {
+        let bytes = CompactBlockRecord::encoded_size_bound(&[]).unwrap();
+        for target in [1, bytes - 1, bytes] {
+            let mut builder = OrderedBuilder::new(IndexState::default(), 2 * bytes).unwrap();
+            for height in 0..2 {
+                builder.push(parsed(record(height, Vec::new()))).unwrap();
+            }
+            for height in 0..2 {
+                let batch = builder.build_batch(Some(1), None, target).unwrap().unwrap();
+                assert_eq!(batch.records.len(), 1);
+                assert_eq!(batch.records[0].height, height);
+            }
+            assert_eq!(builder.pending_bytes(), 0);
+        }
     }
 
     #[test]

@@ -94,8 +94,8 @@ struct DaemonArgs {
     #[arg(long)]
     max_pending_bytes: Option<NonZeroUsize>,
 
-    /// Target size of a compact-index write batch in bytes. The first record must fit. A batch
-    /// can exceed the target to finish a sealable range within the pending byte limit. The
+    /// Target size of a compact-index write batch in bytes. A batch can exceed the target
+    /// for the first record or to finish a sealable range within the pending byte limit. The
     /// packed range uses a separate buffer. This target also limits how far the historical
     /// fetch workers read ahead: they can have at most `--max-pending-bytes` minus the larger of
     /// this value and 2 MB (the largest block record) in flight, plus the one block that the

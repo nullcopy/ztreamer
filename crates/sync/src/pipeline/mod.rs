@@ -137,7 +137,7 @@ pub struct PipelineConfig {
     pub source_segment_blocks: u32,
     pub max_source_bytes: usize,
     pub max_pending_bytes: usize,
-    /// Target write size. A batch can exceed it to finish a sealable range.
+    /// Target write size. A batch can exceed it for one record or to finish a sealable range.
     pub max_batch_bytes: usize,
 }
 

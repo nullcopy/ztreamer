@@ -342,6 +342,16 @@ fn failed_worker_stops_workers_that_wait() {
 }
 
 #[test]
+fn one_byte_batch_target_still_commits_complete_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let source = Fixture::new(8);
+    let config = PipelineConfig { max_batch_bytes: 1, ..config(2) };
+    HistoricalPipeline::new(&index, &source, config).unwrap().sync().unwrap();
+    verify(&index, source.count);
+}
+
+#[test]
 fn historical_pass_seals_a_range_that_the_head_follower_left_in_mutable_rows() {
     // The head follower writes blocks at 10 blocks deep and seals a range at 100 blocks deep.
     // At tip 1,098 it has written blocks 0 to 1,088: range 0..=999 is complete in mutable rows,
