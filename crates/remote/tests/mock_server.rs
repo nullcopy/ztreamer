@@ -235,7 +235,10 @@ async fn cookie_is_reloaded_after_a_dropped_connection() {
         }
     })
     .await;
-    let client = RpcClient::new(mock.config().with_auth(Auth::Cookie(path.clone()))).unwrap();
+    let client = RpcClient::new(
+        mock.config().with_auth(Auth::Cookie(path.clone())).with_retry(fast_retries(1)),
+    )
+    .unwrap();
 
     // The node "restarted" and rotated its cookie after the client read it.
     std::fs::write(&path, "__cookie__:new\n").unwrap();
@@ -246,11 +249,28 @@ async fn cookie_is_reloaded_after_a_dropped_connection() {
     assert_eq!(seen.len(), 2, "one rejected attempt, one with the fresh cookie");
     assert_ne!(seen[0].authorization, seen[1].authorization);
 
-    // A drop with an unchanged cookie file gets no second attempt.
+    // A second call has the same retry budget even when the file is unchanged.
     reject_all.store(true, Ordering::SeqCst);
     let error = client.call::<_, Value>("getblockcount", ()).await.unwrap_err();
     assert!(matches!(error, RpcError::ConnectionClosed { .. }));
-    assert_eq!(mock.seen().len(), 3, "reload found nothing new, so no retry");
+    assert_eq!(mock.seen().len(), 4);
+}
+
+#[tokio::test]
+async fn a_cookie_change_does_not_override_the_retry_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(".cookie");
+    let mock = MockNode::start(|_, _| Reply::Close).await;
+    std::fs::write(&path, "__cookie__:old").unwrap();
+    let config = mock.config().with_auth(Auth::Cookie(path.clone()));
+    let client = RpcClient::new(config.clone()).unwrap();
+    let node = ZakuraClient::new(RpcClient::new(config.with_retry(fast_retries(2))).unwrap());
+    std::fs::write(&path, "__cookie__:new").unwrap();
+
+    assert!(client.call::<_, Value>("getblockcount", ()).await.is_err());
+    assert_eq!(mock.seen().len(), 1);
+    assert!(node.send_raw_transaction(&[1]).await.is_err());
+    assert_eq!(mock.seen().len(), 2);
 }
 
 #[tokio::test]
