@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroUsize,
     ops::RangeInclusive,
     sync::{
         Arc, Mutex,
@@ -27,7 +28,11 @@ use ztreamer_index::index::BlockId;
 use ztreamer_protocol::proto;
 
 use super::*;
-use crate::test_utils::{Client, EphemeralService, LocalServer, hash};
+use crate::{
+    WorkLimits,
+    compact::work_limit::WorkClass,
+    test_utils::{Client, EphemeralService, LocalServer, hash},
+};
 
 type GateSlot = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 
@@ -107,6 +112,7 @@ impl StateBackend for CountingTreeBackend {
         limit: Option<NoteCommitmentSubtreeIndex>,
     ) -> Result<Subtrees<SaplingNode>, BackendError> {
         self.subtree_calls.fetch_add(1, Ordering::SeqCst);
+        self.wait_gate().await;
         let all = self.sapling_subtrees.lock().unwrap();
         let max = limit.map_or(usize::MAX, |l| usize::from(l.0));
         Ok(all.range(start..).take(max).map(|(&k, &v)| (k, v)).collect())
@@ -643,6 +649,22 @@ async fn tx_cache_verifies_canonical_block_hash_before_caching() {
     assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 4);
 }
 
+#[tokio::test(start_paused = true)]
+async fn shared_result_waiters_are_bounded_and_release_capacity() {
+    let followers = Followers::default();
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_WAITING_LEADERS {
+        let mut waiter = Box::pin(followers.wait(std::future::pending::<()>()));
+        assert!(futures_util::poll!(&mut waiter).is_pending());
+        waiting.push(waiter);
+    }
+    assert_eq!(followers.wait(async {}).await, Err(FlightSaturated));
+    assert_eq!(waiting.pop().unwrap().await, Err(FlightSaturated));
+    assert_eq!(followers.wait(async {}).await, Ok(()));
+    drop(waiting);
+    assert_eq!(followers.0.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
     let flights = Arc::new(SingleFlight::<u32, u32>::with_limits(1, 1, Duration::from_millis(40)));
@@ -666,7 +688,7 @@ async fn single_flight_bounds_wait_queue_and_times_out_distinct_misses() {
     };
     entered.notified().await;
 
-    // Waiters joining the active key 1 coalesce without consuming leader or waiter slots.
+    // Callers joining key 1 do not consume a leader slot or a distinct-key waiter slot.
     let coalesced_a = {
         let flights = Arc::clone(&flights);
         tokio::spawn(async move { flights.run(1, || async { 999 }).await })
@@ -747,4 +769,99 @@ async fn taddress_stream_drop_cancels_pending_transaction_lookup() {
             .unwrap();
     assert_eq!(reply.data, vec![0x42; 32]);
     assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+}
+
+// Hold one computation open. A duplicate waiter must leave the second slot available.
+#[tokio::test]
+async fn duplicate_tree_requests_use_only_the_leader_slot() {
+    let backend = CountingTreeBackend::default();
+    let ctx = EphemeralService::with_backend(&[], None, backend.clone()).await;
+    ctx.follower.publish_head(ctx.state, vec![record(0, Vec::new())]).unwrap();
+    let service =
+        ctx.service.with_work_limits(WorkLimits::default().with_tree_state(NonZeroUsize::new(2)));
+
+    for subtree in [false, true] {
+        let request = || async {
+            if subtree {
+                drop(
+                    service
+                        .subtree_roots(proto::GetSubtreeRootsArg {
+                            shielded_protocol: proto::ShieldedProtocol::Sapling as i32,
+                            ..Default::default()
+                        })
+                        .await
+                        .unwrap(),
+                );
+            } else {
+                service.latest_tree_state().await.unwrap();
+            }
+        };
+        let (entered, release) = backend.set_gate();
+        let leader = request();
+        let duplicate = request();
+        tokio::pin!(leader, duplicate);
+        tokio::select! {
+            () = &mut leader => panic!("leader must wait for the backend"),
+            () = entered.notified() => {}
+        }
+        assert!(futures_util::poll!(&mut duplicate).is_pending());
+        let limit = service.work_limit(WorkClass::TreeState);
+        let spare = tokio::time::timeout(Duration::ZERO, limit.admit()).await.unwrap().unwrap();
+        assert!(futures_util::poll!(Box::pin(limit.admit())).is_pending());
+        drop(spare);
+        release.notify_one();
+        tokio::join!(leader, duplicate);
+    }
+    assert_eq!(backend.tree_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.subtree_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn history_backpressure_does_not_block_address_queries() {
+    let tx_id = transaction::Hash([7; 32]);
+    let backend = CountingTreeBackend {
+        tip_height: Some(block::Height(1)),
+        address_txs: Arc::new(Mutex::new(vec![tx_id; 3])),
+        ..Default::default()
+    };
+    backend.insert_tx(
+        tx_id,
+        RawMinedTransaction { data: vec![1], height: block::Height(0), block_hash: Some(hash(0)) },
+    );
+    let ctx = EphemeralService::with_backend(&[], None, backend.clone()).await;
+    let service =
+        ctx.service.with_work_limits(WorkLimits::default().with_address(NonZeroUsize::new(1)));
+    let address = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_owned();
+    let history = service
+        .taddress_transactions(proto::TransparentAddressBlockFilter {
+            address: address.clone(),
+            range: Some(proto::BlockRange::default()),
+        })
+        .await
+        .unwrap();
+    // Two lookups fill the one-item channel and leave the producer waiting for a reader.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while backend.tx_calls.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let streams = service.work_limit(WorkClass::AddressHistory);
+    assert!(futures_util::poll!(Box::pin(streams.admit())).is_pending());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        service.taddress_balance(vec![address.clone()]).await.unwrap();
+        service
+            .address_utxos(proto::GetAddressUtxosArg {
+                addresses: vec![address],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    drop(history);
+    let _next =
+        tokio::time::timeout(Duration::from_secs(1), streams.admit()).await.unwrap().unwrap();
 }

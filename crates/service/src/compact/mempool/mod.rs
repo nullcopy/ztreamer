@@ -67,7 +67,10 @@ impl CompactService {
             snapshot.visible_tip
         };
         let (mut current, mut feed) = self.mempool.subscribe(tip).await?;
-        let (sender, receiver) = mpsc::channel(1);
+        // Reserve the last slot for a terminal error. Even with a buffered transaction,
+        // ending a subscription never waits for the client to read.
+        let (sender, receiver) = mpsc::channel(2);
+        let terminal = sender.clone().try_reserve_owned().expect("the new channel is empty");
         let producer = async move {
             let _permit = permit;
             // The stream ends when the head follower publishes a new visible tip. While the head
@@ -94,7 +97,7 @@ impl CompactService {
                         changed = &mut tip_changed => {
                             drop(feed);
                             if let Err(status) = changed {
-                                let _ = sender.send(Err(status)).await;
+                                terminal.send(Err(status));
                             }
                             return;
                         }
@@ -111,7 +114,7 @@ impl CompactService {
                     changed = &mut tip_changed => {
                         drop(feed);
                         if let Err(status) = changed {
-                            let _ = sender.send(Err(status)).await;
+                            terminal.send(Err(status));
                         }
                         return;
                     }
@@ -122,7 +125,7 @@ impl CompactService {
                         Ok(snapshot) => snapshot,
                         Err(status) => {
                             drop(feed);
-                            let _ = sender.send(Err(status)).await;
+                            terminal.send(Err(status));
                             return;
                         }
                     },

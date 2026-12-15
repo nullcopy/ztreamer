@@ -195,7 +195,6 @@ impl CompactTxStreamer for CompactService {
         &self,
         request: Request<proto::GetAddressUtxosArg>,
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
-        let utxos = self.address_utxos(request.into_inner()).await?;
-        Ok(Response::new(Box::pin(tokio_stream::iter(utxos.into_iter().map(Ok)))))
+        Ok(Response::new(self.address_utxos_stream(request.into_inner()).await?))
     }
 }

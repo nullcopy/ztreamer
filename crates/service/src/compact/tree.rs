@@ -16,7 +16,7 @@ use ztreamer_snapshot::manifest_entry::Frontiers;
 
 use super::{
     BlockKey, CompactService, RpcStream, ServingSnapshot,
-    cache::TreeStateSource,
+    cache::{Followers, TreeStateSource},
     ensure_ready, ensure_tip_ready,
     work_limit::{WorkClass, WorkPermit},
 };
@@ -39,6 +39,7 @@ pub(crate) type SubtreeRootCache = [PoolCache; 3];
 pub(crate) struct PoolCache {
     state: RwLock<Option<CachedRoots>>,
     refresh: Mutex<()>,
+    followers: Followers,
 }
 
 #[derive(Clone, Debug)]
@@ -98,14 +99,14 @@ impl CompactService {
             if let Some(cached) = self.tree_state_cache.get_by_hash(&record.hash) {
                 return Ok((*cached).clone());
             }
-            // Acquire before joining the same cache flight as a durable lookup.
-            let _permit = self.work_limit(WorkClass::TreeState).admit().await?;
             let meta = RecordTreeMeta::from_record(record);
             return self.tree_state_from_backend(meta, snapshot).await;
         }
 
         let permit = self.work_limit(WorkClass::TreeState).admit().await?;
         let meta = self.indexed_record_as::<RecordTreeMeta>(snapshot, key, &permit).await?;
+        // Only the leader needs a work slot while a cache miss is being resolved.
+        drop(permit);
         if let Some(cached) = self.tree_state_cache.get_by_hash(&meta.hash) {
             self.tree_state_cache.record_finalized(meta.height, meta.hash, snapshot);
             return Ok((*cached).clone());
@@ -114,6 +115,7 @@ impl CompactService {
         let cached = self
             .tree_state_cache
             .get_or_compute(meta.height, meta.hash, snapshot, || async {
+                let permit = self.work_limit(WorkClass::TreeState).admit().await?;
                 let index = Arc::clone(&self.index);
                 let generation = snapshot.generation;
                 let frontiers = permit
@@ -143,8 +145,9 @@ impl CompactService {
     ) -> Result<proto::TreeState, Status> {
         let cached = self
             .tree_state_cache
-            .get_or_compute(meta.height, meta.hash, snapshot, || {
-                self.fetch_backend_tree_state(meta)
+            .get_or_compute(meta.height, meta.hash, snapshot, || async {
+                let _permit = self.work_limit(WorkClass::TreeState).admit().await?;
+                self.fetch_backend_tree_state(meta).await
             })
             .await?;
         Ok((*cached).clone())
@@ -203,16 +206,24 @@ impl CompactService {
             return Ok(roots.slice(start, limit));
         }
 
-        let permit = self.work_limit(WorkClass::TreeState).admit().await?;
-        let _refresh = cache.refresh.lock().await;
+        // Join the pool refresh before admission so duplicate requests do not reserve slots.
+        let _refresh =
+            match cache.refresh.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => cache.followers.wait(cache.refresh.lock()).await.map_err(|_| {
+                    Status::unavailable("too many callers waiting for subtree roots")
+                })?,
+            };
         let snapshot = self.snapshot();
+        if snapshot.ready
+            && let Some(roots) = cached_for(cache, &snapshot)
+        {
+            return Ok(roots.slice(start, limit));
+        }
+        let permit = self.work_limit(WorkClass::TreeState).admit().await?;
         if !snapshot.ready {
             drop(_refresh);
             return self.uncached_subtree_roots(protocol, start, limit, snapshot, &permit).await;
-        }
-        if let Some(roots) = cached_for(cache, &snapshot) {
-            drop(_refresh);
-            return Ok(roots.slice(start, limit));
         }
 
         let previous = cache.state.read().unwrap_or_else(PoisonError::into_inner).clone();

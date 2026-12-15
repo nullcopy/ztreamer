@@ -1,6 +1,6 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -13,6 +13,10 @@ use ztreamer_protocol::proto;
 use super::{CompactService, RpcStream, work_limit::WorkClass};
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
+
+/// Bound retained replies across all connections separately from active address queries.
+/// The default gives buffered UTXOs the same memory allowance as the transaction cache.
+pub(crate) const UTXO_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 impl CompactService {
     pub(crate) async fn taddress_transactions(
@@ -37,7 +41,9 @@ impl CompactService {
                 "post-quantum transparent addresses are not supported by this backend",
             ));
         }
-        let permit = self.work_limit(WorkClass::Address).admit().await?;
+        // Client backpressure can retain a history producer, but must not block balance reads.
+        let history = self.work_limit(WorkClass::AddressHistory).admit().await?;
+        let query = self.work_limit(WorkClass::Address).admit().await?;
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));
         let mut end = raw_end.map_or(tip, |height| height.min(tip));
@@ -52,10 +58,12 @@ impl CompactService {
             .address_transaction_ids(address, block::Height(start)..=block::Height(end))
             .await?;
 
+        drop(query);
+
         let service = self.clone();
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
-            let _permit = permit;
+            let _history = history;
             for hash in transactions {
                 let outcome = tokio::select! {
                     biased;
@@ -128,6 +136,36 @@ impl CompactService {
             .take(if limit == 0 { usize::MAX } else { limit })
             .map(utxo_reply)
             .collect()
+    }
+
+    pub(crate) async fn address_utxos_stream(
+        &self,
+        request: proto::GetAddressUtxosArg,
+    ) -> Result<RpcStream<proto::GetAddressUtxosReply>, Status> {
+        let replies = self.address_utxos(request).await?;
+        // Account for the backing vector and the allocations owned by each reply. A slow
+        // reader holds this reservation until the last reply or disconnect, never a query slot.
+        let mut bytes = replies.capacity() * size_of::<proto::GetAddressUtxosReply>();
+        for reply in &replies {
+            bytes += reply.address.capacity() + reply.txid.capacity() + reply.script.capacity();
+            if let Some(pq) = &reply.pq {
+                bytes += pq.commitment.capacity();
+            }
+        }
+        let bytes = u32::try_from(bytes)
+            .map_err(|_| Status::resource_exhausted("UTXO response too large"))?;
+        let reservation = Arc::clone(&self.utxo_buffer_bytes)
+            .try_acquire_many_owned(bytes)
+            .map_err(|_| Status::resource_exhausted("UTXO stream buffer budget exceeded"))?;
+        let mut pending = Some((reservation, replies.into_iter()));
+        Ok(Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
+            let (_, replies) = pending.as_mut()?;
+            let next = replies.next();
+            if replies.len() == 0 {
+                pending = None;
+            }
+            next.map(Ok)
+        }))))
     }
 
     fn parse_addresses(

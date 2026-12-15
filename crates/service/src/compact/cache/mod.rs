@@ -51,8 +51,7 @@ const SINGLE_FLIGHT_SHRINK_THRESHOLD: usize = 256;
 /// Target capacity when shrinking an empty [`SingleFlight`] map after a burst.
 const SINGLE_FLIGHT_SHRINK_CAPACITY: usize = 64;
 
-/// Error returned by [`SingleFlight::run`] when distinct-key miss admission is saturated or times
-/// out waiting for a leader slot.
+/// The queue for a leader slot or a shared result is full or timed out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FlightSaturated;
 
@@ -153,14 +152,14 @@ impl FinalizedHeights {
 /// bounded by `max_leaders` and the queue waiting for a leader slot is bounded in both depth
 /// (`max_waiters`) and wait duration (`admit_timeout`), so a flood of unique misses fails fast
 /// instead of accumulating unbounded waiters. Callers joining an already-active key coalesce
-/// without consuming a leader slot (they add no backend work; aggregate parked requests are
-/// bounded by the transport). If the leader is cancelled before finishing, its RAII guard drops
+/// in a separate bounded queue. If the leader is cancelled before finishing, its guard drops
 /// the channel and removes the key so waiting callers wake up and retry.
 #[derive(Debug)]
 pub(crate) struct SingleFlight<K, V> {
     in_flight: Mutex<HashMap<K, watch::Receiver<Option<V>>>>,
     leaders: Semaphore,
     waiting: AtomicUsize,
+    followers: Followers,
     max_waiters: usize,
     admit_timeout: Duration,
 }
@@ -181,6 +180,7 @@ impl<K, V> SingleFlight<K, V> {
             in_flight: Mutex::new(HashMap::new()),
             leaders: Semaphore::new(max_leaders),
             waiting: AtomicUsize::new(0),
+            followers: Followers::default(),
             max_waiters,
             admit_timeout,
         }
@@ -234,7 +234,7 @@ where
         loop {
             let existing = self.lock().get(&key).cloned();
             if let Some(mut rx) = existing {
-                if let Some(value) = wait_for_leader(&mut rx).await {
+                if let Some(value) = self.followers.wait(wait_for_leader(&mut rx)).await? {
                     return Ok(value);
                 }
                 continue;
@@ -262,12 +262,27 @@ where
                 }
                 FlightRole::Waiter(mut rx) => {
                     drop(permit);
-                    if let Some(value) = wait_for_leader(&mut rx).await {
+                    if let Some(value) = self.followers.wait(wait_for_leader(&mut rx)).await? {
                         return Ok(value);
                     }
                 }
             }
         }
+    }
+}
+
+/// Bound callers waiting for a shared result independently of active work and distinct misses.
+#[derive(Debug, Default)]
+pub(crate) struct Followers(AtomicUsize);
+
+impl Followers {
+    pub(crate) async fn wait<T>(
+        &self,
+        result: impl Future<Output = T>,
+    ) -> Result<T, FlightSaturated> {
+        let _waiter =
+            WaiterGuard::try_enter(&self.0, MAX_WAITING_LEADERS).ok_or(FlightSaturated)?;
+        tokio::time::timeout(WORK_ADMISSION_TIMEOUT, result).await.map_err(|_| FlightSaturated)
     }
 }
 

@@ -1,7 +1,7 @@
 //! Server-wide admission control for [`CompactService`](super::CompactService) work classes.
 //!
 //! Each work class bounds how many requests of that kind run at a time across all connections and
-//! clones of a service, and caps queued waiters to the same bound so saturated classes do not
+//! clones of a service, and caps queued waiters per class so saturated classes do not
 //! retain unbounded request memory. Queued requests wait up to [`WORK_ADMISSION_TIMEOUT`] for a
 //! slot in their class before failing with `UNAVAILABLE`; excess callers fail immediately with
 //! `UNAVAILABLE`.
@@ -42,10 +42,8 @@ pub const DEFAULT_MAX_CONCURRENT_MEMPOOL: NonZeroUsize = NonZeroUsize::new(32).u
 /// headroom for public servers while still bounding per-stream task and memory count.
 pub const DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
 
-/// The default number of transparent-address requests (history, UTXOs, and balances) that run at a
-/// time. These queries hit the node's transparent address index and can hold a streaming producer
-/// or materialize large UTXO/txid responses; 32 allows parallel wallet checks without saturating
-/// backend address-index capacity.
+/// The default limit on simultaneous address queries. A separate pool with the same limit
+/// bounds history producers so a slow reader cannot occupy a query slot during delivery.
 pub const DEFAULT_MAX_CONCURRENT_ADDRESS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 /// The default number of concurrent tree-state and subtree-root requests that need work.
@@ -99,7 +97,8 @@ impl WorkLimit {
     /// Waits up to [`WORK_ADMISSION_TIMEOUT`] for a slot, bounding queued waiters to the class
     /// limit so saturated classes fail fast instead of retaining unbounded request memory. The
     /// caller holds the returned [`WorkPermit`] until its work ends (or response stream drops for
-    /// streaming work), and moves or clones it into any blocking tasks spawned on its behalf.
+    /// streaming work), and moves or clones it into blocking tasks the service starts. A backend
+    /// controls the lifetime of tasks that it starts internally.
     /// Returns an unlimited permit when there is no limit.
     pub(crate) async fn admit(&self) -> Result<WorkPermit, Status> {
         let Some(slots) = &self.slots else {
@@ -299,6 +298,8 @@ pub(crate) enum WorkClass {
     MempoolStream,
     /// Transparent-address history, UTXO, and balance requests.
     Address,
+    /// History producers can wait for clients without occupying the backend address pool.
+    AddressHistory,
     /// Uncached `GetTreeState`, `GetLatestTreeState`, and `GetSubtreeRoots` work.
     TreeState,
     /// `GetBlock` and `GetBlockNullifiers` unary lookups.
@@ -315,6 +316,7 @@ impl WorkClass {
             Self::Mempool => "mempool",
             Self::MempoolStream => "mempool_stream",
             Self::Address => "address",
+            Self::AddressHistory => "address_history",
             Self::TreeState => "tree_state",
             Self::UnaryBlock => "unary_block",
             Self::SendTransaction => "send_transaction",
@@ -330,6 +332,7 @@ impl WorkClass {
             Self::Ranges
             | Self::MempoolStream
             | Self::Address
+            | Self::AddressHistory
             | Self::TreeState
             | Self::UnaryBlock => limit.get().saturating_mul(4),
         }
@@ -406,7 +409,8 @@ impl WorkLimits {
         self
     }
 
-    /// Sets the maximum concurrent transparent-address requests. `None` sets no limit.
+    /// Limits concurrent address index queries and, separately, active history producers.
+    /// Both pools use the same size. `None` disables both limits.
     #[must_use]
     pub const fn with_address(mut self, limit: Option<NonZeroUsize>) -> Self {
         self.address = limit;
@@ -494,6 +498,7 @@ pub(crate) struct WorkLimiters {
     mempool: WorkLimit,
     mempool_streams: WorkLimit,
     address: WorkLimit,
+    history: WorkLimit,
     tree_state: WorkLimit,
     unary_block: WorkLimit,
     send_transaction: WorkLimit,
@@ -507,6 +512,7 @@ impl WorkLimiters {
             mempool: WorkLimit::new(WorkClass::Mempool, limits.mempool),
             mempool_streams: WorkLimit::new(WorkClass::MempoolStream, limits.mempool_streams),
             address: WorkLimit::new(WorkClass::Address, limits.address),
+            history: WorkLimit::new(WorkClass::AddressHistory, limits.address),
             tree_state: WorkLimit::new(WorkClass::TreeState, limits.tree_state),
             unary_block: WorkLimit::new(WorkClass::UnaryBlock, limits.unary_block),
             send_transaction: WorkLimit::new(WorkClass::SendTransaction, limits.send_transaction),
@@ -520,6 +526,7 @@ impl WorkLimiters {
             WorkClass::Mempool => &self.mempool,
             WorkClass::MempoolStream => &self.mempool_streams,
             WorkClass::Address => &self.address,
+            WorkClass::AddressHistory => &self.history,
             WorkClass::TreeState => &self.tree_state,
             WorkClass::UnaryBlock => &self.unary_block,
             WorkClass::SendTransaction => &self.send_transaction,
@@ -548,11 +555,12 @@ mod tests {
     use super::*;
     use crate::test_utils::EphemeralService;
 
-    const ALL_CLASSES: [WorkClass; 7] = [
+    const ALL_CLASSES: [WorkClass; 8] = [
         WorkClass::Ranges,
         WorkClass::Mempool,
         WorkClass::MempoolStream,
         WorkClass::Address,
+        WorkClass::AddressHistory,
         WorkClass::TreeState,
         WorkClass::UnaryBlock,
         WorkClass::SendTransaction,

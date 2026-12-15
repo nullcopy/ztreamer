@@ -206,6 +206,41 @@ fn block_filter(address: String) -> proto::TransparentAddressBlockFilter {
 }
 
 #[tokio::test]
+async fn utxo_buffer_budget_is_shared_until_disconnect_or_last_reply() {
+    let output = AddressUtxo {
+        address: TransparentAddress::parse(LEGACY_MAINNET_ADDRESS, &Network::Mainnet).unwrap(),
+        outpoint: transparent::OutPoint { hash: transaction::Hash([1; 32]), index: 0 },
+        output: AddressUtxoOutput::Legacy(transparent::Output {
+            value: Amount::try_from(1u64).unwrap(),
+            lock_script: transparent::Script::new(&[0x76]),
+        }),
+        height: block::Height(1),
+    };
+    let (mut service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        pq_tx: None,
+        utxos: vec![output],
+    });
+    let request = proto::GetAddressUtxosArg {
+        addresses: vec![LEGACY_MAINNET_ADDRESS.into()],
+        ..Default::default()
+    };
+    let probe = service.address_utxos_stream(request.clone()).await.unwrap();
+    let bytes = super::UTXO_BUFFER_BYTES - service.utxo_buffer_bytes.available_permits();
+    assert!(bytes > 0);
+    drop(probe);
+    assert_eq!(service.utxo_buffer_bytes.available_permits(), super::UTXO_BUFFER_BYTES);
+    service.utxo_buffer_bytes = Arc::new(tokio::sync::Semaphore::new(bytes));
+    let mut stream = service.address_utxos_stream(request.clone()).await.unwrap();
+    let status = service.clone().address_utxos_stream(request.clone()).await.err().unwrap();
+    assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(service.address_utxos(request).await.unwrap().len(), 1);
+    stream.next().await.unwrap().unwrap();
+    assert_eq!(service.utxo_buffer_bytes.available_permits(), bytes);
+}
+
+#[tokio::test]
 async fn pq_utxos_balance_and_transactions_work_end_to_end() {
     let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
     let sample_tx = Arc::clone(&block.transactions[0]);

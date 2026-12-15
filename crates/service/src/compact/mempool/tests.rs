@@ -303,6 +303,22 @@ async fn concurrent_streams_share_one_backend_snapshot_per_refresh() {
     assert_eq!(backend.calls(), 2);
 }
 
+// A terminal status must follow the buffered item without holding an active stream slot.
+#[tokio::test(start_paused = true)]
+async fn failed_stream_releases_slot_before_client_reads_the_last_item() {
+    let backend = CountingMempool::new(vec![sapling_tx()]);
+    let (service, heads, _dir) = counting_service(backend);
+    let service =
+        service.with_work_limits(WorkLimits::default().with_mempool_streams(NonZeroUsize::new(1)));
+    let mut stream = service.mempool_stream().await.unwrap();
+    tokio::task::yield_now().await;
+    heads.send_modify(|head| head.tip_fresh = false);
+    let _slot = service.work_limit(WorkClass::MempoolStream).admit().await.unwrap();
+    stream.next().await.unwrap().unwrap();
+    assert_eq!(stream.next().await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
+    assert!(stream.next().await.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn disconnected_stream_ends_immediately_while_backend_is_stalled() {
     let backend = CountingMempool::new(Vec::new());

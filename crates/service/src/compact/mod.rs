@@ -2,7 +2,7 @@
 
 use std::{num::NonZeroUsize, sync::Arc};
 
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tonic::Status;
 use tracing::Span;
 use zakura_chain::{
@@ -61,6 +61,7 @@ pub struct CompactService {
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
     work_limits: WorkLimiters,
+    utxo_buffer_bytes: Arc<Semaphore>,
     tx_cache: Arc<TransactionCache>,
     tree_state_cache: Arc<TreeStateCache>,
     subtree_roots: Arc<SubtreeRootCache>,
@@ -99,6 +100,7 @@ impl CompactService {
             backend,
             node_version: Arc::default(),
             work_limits: WorkLimiters::default(),
+            utxo_buffer_bytes: Arc::new(Semaphore::new(address::UTXO_BUFFER_BYTES)),
             tx_cache: Arc::new(TransactionCache::new(caches.tx_cache_bytes)),
             tree_state_cache: Arc::new(TreeStateCache::new(caches.tree_state_entries)),
             subtree_roots: Arc::default(),
