@@ -9,9 +9,8 @@ use ztreamer_chain::codec::CompactBlockRecord;
 use ztreamer_index::index::{Index, IndexState};
 
 use super::{
-    CanonicalBlockSource, HeadSyncError, recover_deep_reorg,
+    CanonicalBlockSource, HeadSyncError, HeadUpdate, reconcile, recover,
     serving::{Readiness, ServingSnapshot, SnapshotError},
-    sync_head_once,
 };
 use crate::pipeline::PipelineConfig;
 
@@ -75,7 +74,13 @@ impl HeadFollower {
         state: IndexState,
         volatile_head: Vec<CompactBlockRecord>,
     ) -> Result<(), SnapshotError> {
-        let old = self.snapshot.borrow().clone();
+        self.publish(HeadUpdate { state, head: Some(volatile_head), more: false })
+    }
+
+    fn publish(&self, update: HeadUpdate) -> Result<(), SnapshotError> {
+        let HeadUpdate { state, head, more } = update;
+        let old = self.snapshot();
+        let volatile_head = head.map_or(old.volatile_head, Arc::from);
         let deep_reorg = !old.ready
             || old.durable_tip.is_some_and(|old_durable| {
                 state
@@ -83,7 +88,12 @@ impl HeadFollower {
                     .is_none_or(|new_durable| new_durable.height < old_durable.height)
             });
         let deep_reorg_epoch = old.deep_reorg_epoch + u64::from(deep_reorg);
-        let snapshot = ServingSnapshot::with_head(state, volatile_head, deep_reorg_epoch)?;
+        let mut snapshot = ServingSnapshot::with_head(state, volatile_head, deep_reorg_epoch)?;
+        snapshot.freshness_timeout = old.freshness_timeout;
+        if more {
+            snapshot.tip_fresh = false;
+            snapshot.last_source_success = None;
+        }
         self.snapshot.send_replace(snapshot);
         Ok(())
     }
@@ -105,8 +115,8 @@ impl HeadFollower {
     /// is younger than `freshness_timeout`.
     pub fn mark_source_failure(&self, error: String, freshness_timeout: Duration) {
         let mut snapshot = self.snapshot();
-        snapshot.tip_fresh =
-            snapshot.last_source_success.is_some_and(|last| last.elapsed() < freshness_timeout);
+        snapshot.freshness_timeout = freshness_timeout;
+        snapshot.tip_fresh = snapshot.tip_is_fresh();
         snapshot.source_error = Some(error.into());
         self.snapshot.send_replace(snapshot);
     }
@@ -123,13 +133,13 @@ impl HeadFollower {
         config: PipelineConfig,
     ) -> Result<IndexState, HeadSyncError> {
         let snapshot = self.snapshot();
-        let result = sync_head_once(&self.index, source, &snapshot.volatile_head, config).await;
+        let result = reconcile(&self.index, source, &snapshot.volatile_head, config).await;
         if matches!(result, Err(HeadSyncError::DeepReorg { .. })) {
             self.begin_recovery();
         }
-        let (state, head) = result?;
-        self.publish_head(state, head)
-            .expect("head reconciliation must produce a connected snapshot");
+        let update = result?;
+        let state = update.state;
+        self.publish(update).expect("head reconciliation must produce a connected snapshot");
         Ok(state)
     }
 
@@ -149,14 +159,15 @@ impl HeadFollower {
             otel.status_code = Empty,
             otel.status_description = Empty,
         );
-        let recovered = recover_deep_reorg(&self.index, source, &snapshot.volatile_head, config)
+        let recovered = recover(&self.index, source, &snapshot.volatile_head, config)
             .instrument(span.clone())
             .await;
-        let (state, head) = recovered.inspect_err(|error| {
+        let update = recovered.inspect_err(|error| {
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_description", tracing::field::display(error));
         })?;
-        self.publish_head(state, head).expect("deep recovery must produce a connected snapshot");
+        let state = update.state;
+        self.publish(update).expect("deep recovery must produce a connected snapshot");
         Ok(state)
     }
 
@@ -177,6 +188,7 @@ impl HeadFollower {
             return Err(HeadFollowerError::Config);
         }
 
+        self.snapshot.send_modify(|view| view.freshness_timeout = config.freshness_timeout);
         let mut interval = tokio::time::interval(config.poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The source failed on the last attempt. A change of this state is an event.

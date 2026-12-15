@@ -137,6 +137,61 @@ fn unchanged_tip_skips_suffix_reads() {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn slow_source_advances_before_the_attempt_times_out() {
+    struct SlowSource;
+
+    #[tonic::async_trait]
+    impl CanonicalBlockSource for SlowSource {
+        async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError> {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            Ok(Some(raw_block(height)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = std::sync::Arc::new(open_index(dir.path()));
+    let follower = HeadFollower::new(index.clone(), index.state().unwrap());
+    let state = tokio::time::timeout(
+        HeadFollowerConfig::default().attempt_timeout,
+        follower.sync_head(&mut SlowSource, PipelineConfig::default()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(state.durable_tip().is_some());
+    assert!(!follower.readiness().tip);
+}
+
+#[tokio::test]
+async fn follower_advances_in_windows_and_expires_an_idle_tip() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = std::sync::Arc::new(open_index(dir.path()));
+    let follower = HeadFollower::new(index.clone(), index.state().unwrap());
+    let config = PipelineConfig::default();
+    let mut source = Source((0..=1_000).map(raw_block).collect());
+    follower.sync_head(&mut source, config).await.unwrap();
+    assert_eq!(follower.snapshot().visible_tip.unwrap().height, 999);
+    assert!(!follower.readiness().tip);
+
+    source.0.extend((1_001..=1_900).map(raw_block));
+    follower.sync_head(&mut source, config).await.unwrap();
+    assert_eq!(follower.snapshot().visible_tip.unwrap().height, 1_899);
+    assert!(!follower.readiness().tip);
+    follower.sync_head(&mut source, config).await.unwrap();
+    let before = follower.snapshot();
+    assert!(before.readiness().tip);
+    assert_eq!(before.visible_tip.unwrap().height, 1_900);
+    follower.sync_head(&mut TipOnly(before.visible_tip.unwrap()), config).await.unwrap();
+    let mut after = follower.snapshot();
+    assert!(std::sync::Arc::ptr_eq(&before.volatile_head, &after.volatile_head));
+    assert!(after.last_source_success >= before.last_source_success);
+    after.last_source_success = Some(std::time::Instant::now() - after.freshness_timeout);
+    assert!(!after.readiness().tip);
+    assert!(after.readiness().historical);
+    index.latest().unwrap().verify_continuity().unwrap();
+}
+
 #[test]
 fn a_tip_change_reads_the_new_blocks_only() {
     tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {

@@ -358,7 +358,7 @@ fn ensure_ready(snapshot: &ServingSnapshot) -> Result<(), Status> {
 
 fn ensure_tip_ready(snapshot: &ServingSnapshot) -> Result<(), Status> {
     ensure_ready(snapshot)?;
-    if snapshot.tip_fresh {
+    if snapshot.tip_is_fresh() {
         Ok(())
     } else {
         Err(Status::unavailable("canonical head source is stale"))

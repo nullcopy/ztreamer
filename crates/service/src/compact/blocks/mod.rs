@@ -209,7 +209,7 @@ impl CompactService {
                 visible_tip.height
             )));
         }
-        if !snapshot.tip_fresh
+        if !snapshot.tip_is_fresh()
             && snapshot
                 .durable_tip
                 .is_none_or(|durable| start > durable.height || end > durable.height)

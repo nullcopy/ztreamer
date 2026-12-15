@@ -25,6 +25,9 @@ mod serving;
 pub use follower::{HeadFollower, HeadFollowerConfig, HeadFollowerError};
 pub use serving::{Readiness, RecoveryActive, ServingSnapshot, SnapshotError};
 
+// Leave time in the normal 30 s attempt for the final hash check and commit.
+const HEAD_READ_TARGET: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// The canonical-head operations Ztreamer needs from Zakura.
 ///
 /// # Implementation guide
@@ -71,7 +74,7 @@ pub enum HeadError {
     Anchor { height: u32 },
     #[error("Zakura's canonical head changed while it was read")]
     Changed,
-    #[error("Zakura returned more than its {MAX_BLOCK_REORG_HEIGHT}-block non-finalized window")]
+    #[error("canonical head height overflow")]
     Window,
     #[error(transparent)]
     Parse(#[from] CompactParseError),
@@ -117,6 +120,8 @@ pub struct CanonicalSuffix {
     pub retained: Option<BlockId>,
     /// The canonical blocks after the retained block, in height order.
     pub blocks: Vec<ParsedCompactBlock>,
+    /// More blocks are available after this bounded prefix.
+    pub more: bool,
 }
 
 /// Reads one stable canonical suffix after `previous_hash` and prepares its compact records.
@@ -140,6 +145,7 @@ pub async fn poll_canonical_head(
 
     let linked = known
         .iter()
+        .take(MAX_BLOCK_REORG_HEIGHT as usize)
         .zip(start..)
         .scan(previous_hash, |parent, (block, height)| {
             let linked = block.height == height && block.previous_hash == *parent;
@@ -168,15 +174,22 @@ pub async fn poll_canonical_head(
     let retained =
         canonical.checked_sub(1).map(|index| BlockId::new(known[index].height, known[index].hash));
 
+    // Always collect enough new blocks for durable progress on a slow source.
+    let started = tokio::time::Instant::now();
     let mut raw = Vec::new();
     let mut expected_parent = retained.map_or(previous_hash, |block| block.hash);
     let mut height = retained
         .map_or(Some(start), |block| block.height.checked_add(1))
         .ok_or(HeadError::Window)?;
-    while let Some(block) = source.block(height).await? {
-        if height - start == MAX_BLOCK_REORG_HEIGHT {
-            return Err(HeadError::Window);
+    // Publish a checked prefix even when the node advances faster than one poll.
+    const { assert!(MAX_BLOCK_REORG_HEIGHT > SEAL_DEPTH + PERSIST_DEPTH) };
+    let more = loop {
+        if height - start == MAX_BLOCK_REORG_HEIGHT
+            || (raw.len() > PERSIST_DEPTH as usize && started.elapsed() >= HEAD_READ_TARGET)
+        {
+            break source.block_hash(height).await?.is_some();
         }
+        let Some(block) = source.block(height).await? else { break false };
         let parent: block::Hash = block
             .bytes
             .get(4..36)
@@ -189,7 +202,7 @@ pub async fn poll_canonical_head(
         expected_parent = block.hash;
         raw.push(block);
         height = height.checked_add(1).ok_or(HeadError::Window)?;
-    }
+    };
 
     let last = raw.last().map(|block| BlockId::new(block.height.0, block.hash)).or(retained);
     if let Some(last) = last
@@ -199,24 +212,45 @@ pub async fn poll_canonical_head(
     }
 
     let blocks = raw.iter().map(parse_block).collect::<Result<Vec<_>, _>>()?;
-    Ok(CanonicalSuffix { retained, blocks })
+    Ok(CanonicalSuffix { retained, blocks, more })
 }
 
-/// Reconciles the canonical head and atomically replaces an ordinary reorg suffix. When the
-/// tip of the source did not change, it returns at once. If it changed, the work is in a
-/// `head.reconcile` span.
+struct HeadUpdate {
+    state: IndexState,
+    // An unchanged poll can renew the existing shared slice without cloning its records.
+    head: Option<Vec<CompactBlockRecord>>,
+    more: bool,
+}
+
+impl HeadUpdate {
+    fn into_parts(self, current: &[CompactBlockRecord]) -> (IndexState, Vec<CompactBlockRecord>) {
+        (self.state, self.head.unwrap_or_else(|| current.to_vec()))
+    }
+}
+
+/// Reconciles one window and atomically replaces an ordinary reorg suffix. If the source
+/// tip changes, the work is in a `head.reconcile` span. A larger gap takes multiple calls.
 pub async fn sync_head_once(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+    Ok(reconcile(index, source, current_head, config).await?.into_parts(current_head))
+}
+
+async fn reconcile(
+    index: &Index,
+    source: &mut impl CanonicalBlockSource,
+    current_head: &[CompactBlockRecord],
+    config: PipelineConfig,
+) -> Result<HeadUpdate, HeadSyncError> {
     let state = index.state()?;
     let old_tip = current_head.last().map(|block| BlockId::new(block.height, block.hash));
     if let Some(old_tip) = old_tip
         && source.tip().await? == Some(old_tip)
     {
-        return Ok((state, current_head.to_vec()));
+        return Ok(HeadUpdate { state, head: None, more: false });
     }
     let span = tracing::info_span!(
         "head.reconcile",
@@ -256,7 +290,7 @@ async fn replace_suffix(
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
     old_visible_tip: u32,
-) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+) -> Result<HeadUpdate, HeadSyncError> {
     let mut state = index.state()?;
     let anchor_height = old_visible_tip.checked_sub(SEAL_DEPTH);
     let anchor_record = anchor_height
@@ -332,16 +366,26 @@ async fn replace_suffix(
     }
     let durable_tip = state.durable_tip().expect("a reorg replacement retains its ancestor").height;
     let volatile = canonical.into_iter().filter(|block| block.height > durable_tip).collect();
-    Ok((state, volatile))
+    Ok(HeadUpdate { state, head: Some(volatile), more: suffix.more })
 }
 
-/// Finds the common ancestor and atomically publishes a fully staged deep-reorg generation.
+/// Finds the common ancestor and atomically publishes a checked replacement window.
+/// Subsequent polls extend the replacement if the source has more blocks.
 pub async fn recover_deep_reorg(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+    Ok(recover(index, source, current_head, config).await?.into_parts(current_head))
+}
+
+async fn recover(
+    index: &Index,
+    source: &mut impl CanonicalBlockSource,
+    current_head: &[CompactBlockRecord],
+    config: PipelineConfig,
+) -> Result<HeadUpdate, HeadSyncError> {
     let state = index.state()?;
     let old_visible_tip = current_head
         .last()
@@ -368,7 +412,8 @@ pub async fn recover_deep_reorg(
 
     let common = current_record(index, state, current_head, matching)?
         .ok_or(HeadSyncError::NoCommonAncestor)?;
-    let prepared = poll_canonical_head(source, matching + 1, common.hash, &[]).await?.blocks;
+    let suffix = poll_canonical_head(source, matching + 1, common.hash, &[]).await?;
+    let prepared = suffix.blocks;
     let visible_tip = prepared.last().map_or(matching, |block| block.height);
     let base_state =
         state.with_durable_tip(BlockId::new(common.height, common.hash), common.end_tree_sizes);
@@ -394,7 +439,8 @@ pub async fn recover_deep_reorg(
     )?;
     let durable_tip =
         state.durable_tip().expect("deep recovery retains its common ancestor").height;
-    Ok((state, canonical.into_iter().filter(|block| block.height > durable_tip).collect()))
+    let volatile = canonical.into_iter().filter(|block| block.height > durable_tip).collect();
+    Ok(HeadUpdate { state, head: Some(volatile), more: suffix.more })
 }
 
 async fn sync_extension_once(
@@ -402,12 +448,13 @@ async fn sync_extension_once(
     source: &mut impl CanonicalBlockSource,
     mut state: IndexState,
     config: PipelineConfig,
-) -> Result<(IndexState, Vec<CompactBlockRecord>), HeadSyncError> {
+) -> Result<HeadUpdate, HeadSyncError> {
     let start = state.next_height().ok_or(IngestError::Overflow)?;
     let previous_hash = state.durable_tip().map_or(GENESIS_PREVIOUS_BLOCK_HASH, |tip| tip.hash);
-    let prepared = poll_canonical_head(source, start, previous_hash, &[]).await?.blocks;
+    let suffix = poll_canonical_head(source, start, previous_hash, &[]).await?;
+    let prepared = suffix.blocks;
     let Some(visible_tip) = prepared.last().map(|block| block.height) else {
-        return Ok((state, Vec::new()));
+        return Ok(HeadUpdate { state, head: Some(Vec::new()), more: false });
     };
     let durable_through = visible_tip.checked_sub(PERSIST_DEPTH);
     let seal_through = visible_tip.checked_sub(SEAL_DEPTH);
@@ -423,7 +470,7 @@ async fn sync_extension_once(
     }
 
     let volatile = builder.drain_records(visible_tip, config.max_batch_bytes)?;
-    Ok((state, volatile))
+    Ok(HeadUpdate { state, head: Some(volatile), more: suffix.more })
 }
 
 fn current_record(

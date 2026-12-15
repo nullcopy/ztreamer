@@ -3,7 +3,10 @@
 //! [`HeadFollower`](super::HeadFollower) publishes one [`ServingSnapshot`] after each change of
 //! the index or of the head source. The readers of the index serve at its generation.
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use ztreamer_chain::codec::CompactBlockRecord;
 use ztreamer_index::index::{BlockId, IndexState};
@@ -17,7 +20,10 @@ pub struct ServingSnapshot {
     pub visible_tip: Option<BlockId>,
     pub volatile_head: Arc<[CompactBlockRecord]>,
     pub ready: bool,
+    /// Whether the last poll reached the source tip. Use [`Self::tip_is_fresh`] to check its age.
     pub tip_fresh: bool,
+    /// Maximum age of a successful poll for a tip-dependent read.
+    pub freshness_timeout: Duration,
     pub last_source_success: Option<Instant>,
     pub source_error: Option<Arc<str>>,
 }
@@ -32,6 +38,7 @@ impl From<IndexState> for ServingSnapshot {
             volatile_head: Arc::default(),
             ready: true,
             tip_fresh: false,
+            freshness_timeout: super::HeadFollowerConfig::default().freshness_timeout,
             last_source_success: None,
             source_error: None,
         }
@@ -62,11 +69,17 @@ impl ServingSnapshot {
         if self.ready { Ok(self.generation) } else { Err(RecoveryActive) }
     }
 
+    /// Checks the deadline even while the next poll is pending.
+    pub fn tip_is_fresh(&self) -> bool {
+        self.tip_fresh
+            && self.last_source_success.is_none_or(|last| last.elapsed() < self.freshness_timeout)
+    }
+
     /// The readiness that the snapshot gives.
     pub fn readiness(&self) -> Readiness {
         Readiness {
             historical: self.durable_tip.is_some(),
-            tip: self.ready && self.tip_fresh,
+            tip: self.ready && self.tip_is_fresh(),
             recovering: !self.ready,
             source_error: self.source_error.clone(),
         }
@@ -74,12 +87,12 @@ impl ServingSnapshot {
 
     pub(crate) fn with_head(
         state: IndexState,
-        volatile_head: Vec<CompactBlockRecord>,
+        volatile_head: Arc<[CompactBlockRecord]>,
         deep_reorg_epoch: u64,
     ) -> Result<Self, SnapshotError> {
         let mut expected_height = state.durable_tip().map_or(0, |tip| tip.height.saturating_add(1));
         let mut previous_hash = state.durable_tip().map(|tip| tip.hash);
-        for block in &volatile_head {
+        for block in volatile_head.iter() {
             if block.height != expected_height
                 || previous_hash.is_some_and(|hash| block.previous_hash != hash)
             {
@@ -97,9 +110,10 @@ impl ServingSnapshot {
             deep_reorg_epoch,
             durable_tip: state.durable_tip(),
             visible_tip,
-            volatile_head: volatile_head.into(),
+            volatile_head,
             ready: true,
             tip_fresh: true,
+            freshness_timeout: super::HeadFollowerConfig::default().freshness_timeout,
             last_source_success: Some(Instant::now()),
             source_error: None,
         })
