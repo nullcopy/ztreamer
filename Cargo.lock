@@ -1623,6 +1623,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "incrementalmerkletree"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a3219af97e23b350fa88ac560a9820cf718c008aa0eeb12d31a0eaeb9465e23"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "indenter"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4148,7 +4157,7 @@ dependencies = [
  "getset",
  "group",
  "hex",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.8.2",
  "itertools 0.14.0",
  "rand_core 0.6.4",
  "rayon",
@@ -4424,7 +4433,7 @@ dependencies = [
  "corez",
  "getset",
  "hex",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.8.2",
  "maybe-rayon",
  "nonempty",
  "once_cell",
@@ -4492,7 +4501,7 @@ dependencies = [
  "corez",
  "ff",
  "hex",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.8.2",
  "nonempty",
  "rand_core 0.10.1",
  "sha2 0.10.9",
@@ -4672,7 +4681,7 @@ dependencies = [
  "getset",
  "group",
  "hex",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.8.2",
  "once_cell",
  "rand 0.10.4",
  "rand_core 0.10.1",
@@ -5131,7 +5140,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.9.2",
  "metrics",
  "prost",
  "rand 0.10.4",
@@ -5167,7 +5176,7 @@ version = "0.4.4"
 dependencies = [
  "criterion",
  "heed",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.9.2",
  "libc",
  "metrics",
  "metrics-util",
@@ -5244,7 +5253,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "incrementalmerkletree",
+ "incrementalmerkletree 0.9.2",
  "lru",
  "percent-encoding",
  "serde",
