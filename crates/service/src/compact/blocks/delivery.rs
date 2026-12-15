@@ -69,6 +69,10 @@ pub(crate) fn with_idle_timeout<T: Send + 'static>(stream: RpcStream<T>) -> RpcS
     let delivery = Arc::new(Mutex::new(Delivery { stream: Some(stream), deadline: Some(wake) }));
     // A timeout inside poll_next alone cannot release a stream that is never polled again.
     let weak = Arc::downgrade(&delivery);
+    // Abort is asynchronous. Link the timer to the request without delaying the
+    // request's close event until Tokio next schedules the cancelled task.
+    let span = tracing::trace_span!(parent: None, "range.delivery");
+    span.follows_from(tracing::Span::current());
     let timer = tokio::spawn(
         async move {
             loop {
@@ -83,7 +87,7 @@ pub(crate) fn with_idle_timeout<T: Send + 'static>(stream: RpcStream<T>) -> RpcS
                 }
             }
         }
-        .in_current_span(),
+        .instrument(span),
     );
     Box::pin(RangeStream { delivery, timer, done: false })
 }

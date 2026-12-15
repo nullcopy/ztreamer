@@ -199,6 +199,19 @@ async fn range_admission_is_shared_and_releases_on_drop() {
             .unwrap();
 }
 
+#[tokio::test]
+async fn dropping_a_range_closes_the_request_before_the_timer_runs() {
+    use ztreamer_chain::test_utils::{capture_spans, closed_spans};
+
+    let ((), lines) = capture_spans(|| {
+        tracing::info_span!("test.range").in_scope(|| {
+            let stream: RpcStream<()> = Box::pin(tokio_stream::empty());
+            drop(with_idle_timeout(stream));
+        });
+    });
+    assert_eq!(closed_spans(&lines, "test.range").count(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn idle_range_releases_its_slot_while_active_delivery_renews_it() {
     let ctx = EphemeralService::sealed_through(200).await;
