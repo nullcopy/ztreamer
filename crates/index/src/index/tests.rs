@@ -1114,20 +1114,39 @@ fn deep_reorg_rebuilds_the_affected_sealed_range() {
 }
 
 #[test]
+fn shortened_reorg_unseals_only_ranges_above_the_new_seal_height() {
+    for (height, seal, expected) in [(998, 998, None), (999, 999, Some(999)), (1_000, 900, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let state = index.write(batch(&index, 0..=1_100, 1_200)).unwrap();
+        let common = BlockId::new(height, hash(height));
+        let next =
+            index.replace_deep_suffix(state.generation(), common, Vec::new(), Some(seal)).unwrap();
+        assert_eq!(next.durable_tip(), Some(common));
+        assert_eq!(next.sealed_through(), expected);
+        index.latest().unwrap().verify_continuity().unwrap();
+    }
+}
+
+#[test]
 fn deep_reorg_at_a_range_boundary_keeps_the_shared_hashes() {
     let dir = tempfile::tempdir().unwrap();
     let index = open_index(dir.path());
-    let old = index.write(batch(&index, 0..=1_100, 1_200)).unwrap();
+    install(&index, 0, VerifyState::Verified).unwrap();
+    let meta = index.latest().unwrap().range_meta(0).unwrap().unwrap();
+    let old = index.write(batch(&index, 1_000..=1_100, 1_200)).unwrap();
     assert_eq!(old.sealed_through(), Some(999));
 
-    // The affected range is the whole sealed range 0..=999, and every block in it is in both
-    // the old and the new branch. The writer removes its hashes before it writes them again.
     let common = BlockId::new(999, hash(999));
     let replacement = branch(common, 1_000..=1_050);
     let state =
         index.replace_deep_suffix(old.generation(), common, replacement, Some(999)).unwrap();
 
     assert_eq!(state.sealed_through(), Some(999));
+    drop(index);
+    let index = open_index(dir.path());
+    assert_eq!(index.state().unwrap().verified_through(), Some(999));
+    assert_eq!(index.latest().unwrap().range_meta(0).unwrap(), Some(meta));
     for height in [0, 500, 999] {
         let block = index
             .snapshot(state.generation())

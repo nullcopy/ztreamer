@@ -143,8 +143,7 @@ impl CompactService {
         let pools =
             PoolSelection::from_mempool_request(&request.pool_types, self.pq_compact_support)?;
         let permit = self.work_limit(WorkClass::Mempool).admit().await?;
-        let tip = self.snapshots.borrow().visible_tip;
-        let snapshot = self.mempool.snapshot(tip).await?;
+        let snapshot = self.mempool.snapshot().await?;
         if snapshot.transactions.is_empty() {
             return Ok(Box::pin(tokio_stream::iter(std::iter::empty())));
         }

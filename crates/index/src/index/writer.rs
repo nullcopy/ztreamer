@@ -166,19 +166,22 @@ impl<'env> IndexWriter<'env> {
             return Err(IndexError::Replacement { height: common_ancestor.height });
         }
 
-        let affected_start = range_start(common_ancestor.height);
+        // Preserve a complete shared range, including its verification and metadata.
+        let first_changed = common.height.checked_add(1).ok_or(IndexError::Overflow)?;
+        let first_mutable = seal_through.map_or(0, |height| height.saturating_add(1));
+        let affected_start = range_start(first_changed.min(first_mutable));
         let old_records = (affected_start..=old_tip.height)
             .map(|height| self.read(height))
             .collect::<Result<Vec<_>, _>>()?;
-        let prefix_len = (common_ancestor.height - affected_start + 1) as usize;
-        let mut canonical = old_records[..prefix_len].to_vec();
-        canonical.extend(replacement);
-        if canonical.windows(2).any(|pair| {
-            pair[0].height.checked_add(1) != Some(pair[1].height)
-                || pair[1].previous_hash != pair[0].hash
+        let parents = std::iter::once(&common).chain(&replacement);
+        if parents.zip(&replacement).any(|(parent, child)| {
+            parent.height.checked_add(1) != Some(child.height) || child.previous_hash != parent.hash
         }) {
             return Err(IndexError::Replacement { height: common_ancestor.height });
         }
+        let prefix_len = (first_changed - affected_start) as usize;
+        let mut canonical = old_records[..prefix_len].to_vec();
+        canonical.extend(replacement);
 
         self.truncate_trees(common_ancestor.height, common.end_tree_sizes)?;
         // Do all deletes before the first put: `canonical` shares its prefix hashes
@@ -186,7 +189,7 @@ impl<'env> IndexWriter<'env> {
         old_records.iter().try_for_each(|record| self.delete_block(record))?;
         self.delete_ranges_from(affected_start)?;
         canonical.iter().try_for_each(|record| self.put_block(record))?;
-        let tip = canonical.last().expect("the common-ancestor prefix is non-empty");
+        let tip = canonical.last().unwrap_or(&common);
         self.set_tip(BlockId::new(tip.height, tip.hash), tip.end_tree_sizes);
         self.seal_ranges(seal_through, &mut Vec::new().into_iter().peekable())?;
         self.commit()

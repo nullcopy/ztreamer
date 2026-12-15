@@ -12,9 +12,17 @@ async fn wire_server_preserves_blocks_filters_and_boundaries() {
     let server = support::LocalServer::start().await;
     let reference = support::Fixture::new().await;
     let mut client = support::Client::connect(server.endpoint.clone()).await.unwrap();
-    for (start, end) in
-        [(100, 199), (199, 100), (950, 1049), (1950, 2049), (2150, 2209), (2209, 2150)]
-    {
+    for (start, end) in [
+        (0, 0),
+        (1, 0),
+        (65, 0),
+        (100, 199),
+        (199, 100),
+        (950, 1049),
+        (1950, 2049),
+        (2150, 2209),
+        (2209, 2150),
+    ] {
         for pools in [
             vec![],
             vec![proto::PoolType::Orchard as i32],

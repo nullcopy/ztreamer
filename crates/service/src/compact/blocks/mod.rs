@@ -293,11 +293,8 @@ impl CompactService {
                         return Some(Err(reorganized(first.height())));
                     }
                 }
-                cursor = (chunk_end != end).then_some(if ascending {
-                    chunk_end + 1
-                } else {
-                    chunk_end - 1
-                });
+                cursor = (chunk_end != end)
+                    .then(|| if ascending { chunk_end + 1 } else { chunk_end - 1 });
                 records = chunk.into_iter();
             }
         })));

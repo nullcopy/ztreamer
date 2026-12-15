@@ -41,10 +41,19 @@ struct ShortStreamSource {
     offsets: Arc<Mutex<Vec<u64>>>,
 }
 
+#[tokio::test(start_paused = true)]
+async fn pending_manifest_times_out_and_permits_retry_or_fallback() {
+    let source = ShortStreamSource { blob: Bytes::new(), bytes: 0, offsets: Arc::default() };
+    let error = Fetcher::new(Box::new(source)).manifest().await.unwrap_err();
+    assert!(matches!(error, FetchError::ManifestTimeout));
+    assert!(error.is_retryable());
+    assert!(error.is_out_of_reach());
+}
+
 #[async_trait]
 impl RangeSource for ShortStreamSource {
     async fn manifest(&self) -> Result<Manifest, FetchError> {
-        unimplemented!("the tests read blobs only")
+        std::future::pending().await
     }
 
     async fn fetch_blob(
@@ -128,6 +137,17 @@ async fn http_manifest_verifies_with_the_key_of_the_caller() {
     assert!(format!("{fetcher:?}").contains(base.trim_end_matches('/')), "{fetcher:?}");
     let entry = &http.snapshot.manifest.entries()[3];
     assert_eq!(fetcher.blob(entry).await.unwrap(), http.blob(3_000));
+}
+
+#[tokio::test]
+async fn http_metadata_stops_at_the_byte_limit() {
+    let http = Http::with_ranges(1).await;
+    let key = SigningKey::from_bytes(&SEED).verification_key();
+    let source = HttpSource::new(http.server.base.clone(), key).unwrap();
+    let path = ManifestPointer::PATH;
+    let bytes = source.read(path, SIDECAR_BYTES_MAX).await.unwrap();
+    assert_eq!(source.read(path, bytes.len()).await.unwrap(), bytes);
+    assert!(matches!(source.read(path, bytes.len() - 1).await, Err(FetchError::ManifestLimit)));
 }
 
 #[tokio::test]

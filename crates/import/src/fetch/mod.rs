@@ -61,6 +61,13 @@ pub const MAX_RESUMES_WITHOUT_PROGRESS: u32 = 5;
 /// and a blob of `n` bytes needs at most `n / RESUME_PROGRESS_BYTES` resumes with progress.
 pub const RESUME_PROGRESS_BYTES: usize = 1 << 20;
 
+// Limit the whole metadata exchange, including the pointer, signature and peer stream.
+// At 1,000 blocks per range the count allows over 16 million blocks.
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MANIFEST_BYTES_MAX: usize = 64 << 20;
+const MANIFEST_ENTRIES_MAX: usize = 16_384;
+const SIDECAR_BYTES_MAX: usize = 64 << 10;
+
 /// The longest time that a blob request waits for its stream to open or for its next chunk.
 pub const MAX_WAIT_WITHOUT_BYTES: Duration = Duration::from_secs(5 * 60);
 
@@ -145,6 +152,12 @@ impl RequestLimit {
 /// Why a source gave no manifest or no blob.
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
+    /// The source did not finish a manifest attempt before the deadline.
+    #[error("manifest request timed out")]
+    ManifestTimeout,
+    /// The metadata exceeds the byte or entry limit of the importer.
+    #[error("manifest exceeds the import limit")]
+    ManifestLimit,
     /// The base URL and a path do not make a URL.
     #[error("{0} is not a valid URL")]
     Url(String),
@@ -242,9 +255,11 @@ impl FetchError {
     /// [`FetchErrorKind::Terminal`].
     pub fn kind(&self) -> FetchErrorKind {
         match self {
-            Self::Http { .. } | Self::Body(_) | Self::Connect(_) | Self::EarlyEof { .. } => {
-                FetchErrorKind::Retryable
-            }
+            Self::ManifestTimeout
+            | Self::Http { .. }
+            | Self::Body(_)
+            | Self::Connect(_)
+            | Self::EarlyEof { .. } => FetchErrorKind::Retryable,
             Self::Grpc(status) => {
                 if Self::is_permanent_grpc_code(status.code()) {
                     FetchErrorKind::OutOfReach
@@ -253,7 +268,8 @@ impl FetchError {
                 }
             }
             Self::Stalled => FetchErrorKind::OutOfReach,
-            Self::Url(_)
+            Self::ManifestLimit
+            | Self::Url(_)
             | Self::Status { .. }
             | Self::Tls(_)
             | Self::Latest(_)
@@ -348,7 +364,13 @@ impl Fetcher {
 
     /// The manifest of the source.
     pub async fn manifest(&self) -> Result<Manifest, FetchError> {
-        self.source.manifest().await
+        let manifest = tokio::time::timeout(MANIFEST_TIMEOUT, self.source.manifest())
+            .await
+            .map_err(|_| FetchError::ManifestTimeout)??;
+        if manifest.entries().len() > MANIFEST_ENTRIES_MAX {
+            return Err(FetchError::ManifestLimit);
+        }
+        Ok(manifest)
     }
 
     /// The blob of `entry`, with the length and the digest of the entry.
@@ -568,15 +590,25 @@ impl HttpSource {
     }
 
     /// Reads the file at `path` to its end.
-    async fn read(&self, path: &str) -> Result<Bytes, FetchError> {
-        Ok(self.get(path, 0).await?.into_body().collect().await?.to_bytes())
+    async fn read(&self, path: &str, limit: usize) -> Result<Bytes, FetchError> {
+        let mut body = self.get(path, 0).await?.into_body();
+        let mut bytes = BytesMut::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(data) = frame?.into_data() {
+                if data.len() > limit - bytes.len() {
+                    return Err(FetchError::ManifestLimit);
+                }
+                bytes.extend_from_slice(&data);
+            }
+        }
+        Ok(bytes.freeze())
     }
 
     /// Reads the manifest at `path` and its signature file, and verifies the signature with
     /// the key of the caller.
     async fn signed(&self, path: &ManifestPath) -> Result<Bytes, FetchError> {
-        let bytes = self.read(&path.to_string()).await?;
-        let signature = self.read(&path.signature_path()).await?;
+        let bytes = self.read(&path.to_string(), MANIFEST_BYTES_MAX).await?;
+        let signature = self.read(&path.signature_path(), SIDECAR_BYTES_MAX).await?;
         SignatureFile::try_from(&signature[..])
             .and_then(|signature| signature.verify(&bytes, &self.key))
             .map_err(|_| FetchError::Signature { path: path.to_string() })?;
@@ -585,7 +617,10 @@ impl HttpSource {
 
     /// Reads `latest.json` and verifies its signature with the key of the caller.
     async fn latest(&self) -> Result<ManifestPointer, FetchError> {
-        Ok(ManifestPointer::from_signed_json(&self.read(ManifestPointer::PATH).await?, &self.key)?)
+        Ok(ManifestPointer::from_signed_json(
+            &self.read(ManifestPointer::PATH, SIDECAR_BYTES_MAX).await?,
+            &self.key,
+        )?)
     }
 }
 
@@ -751,7 +786,14 @@ impl RangeSource for PeerSource {
         let mut listed =
             client.list_ranges(ListRangesRequest { from_start_height: 0 }).await?.into_inner();
         let mut entries = Vec::new();
+        let mut remaining = MANIFEST_BYTES_MAX;
         while let Some(entry) = listed.message().await? {
+            if entries.len() == MANIFEST_ENTRIES_MAX {
+                return Err(FetchError::ManifestLimit);
+            }
+            remaining = remaining
+                .checked_sub(prost::Message::encoded_len(&entry))
+                .ok_or(FetchError::ManifestLimit)?;
             entries.push(ManifestEntry::try_from(entry)?);
         }
         Ok(Manifest::from_entries_to_gap(info.network, block::Hash(genesis_hash), entries)?)
