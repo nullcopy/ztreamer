@@ -27,7 +27,7 @@ use ztreamer_index::index::BlockId;
 use ztreamer_protocol::proto;
 
 use super::*;
-use crate::test_utils::{EphemeralService, hash};
+use crate::test_utils::{Client, EphemeralService, LocalServer, hash};
 
 type GateSlot = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
 
@@ -38,6 +38,7 @@ struct CountingTreeBackend {
     tip_height: Option<block::Height>,
     tree_state: TreeState,
     sapling_subtrees: Arc<Mutex<Subtrees<SaplingNode>>>,
+    balance_calls: Arc<AtomicUsize>,
     tx_calls: Arc<AtomicUsize>,
     tree_calls: Arc<AtomicUsize>,
     subtree_calls: Arc<AtomicUsize>,
@@ -133,9 +134,10 @@ impl StateBackend for CountingTreeBackend {
     }
     async fn address_balance(
         &self,
-        _addresses: HashSet<TransparentAddress>,
+        addresses: HashSet<TransparentAddress>,
     ) -> Result<Amount<NonNegative>, BackendError> {
-        Ok(Amount::zero())
+        self.balance_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(Amount::try_from(addresses.len() as u64).unwrap())
     }
     async fn address_utxos(
         &self,
@@ -155,6 +157,23 @@ impl StateBackend for CountingTreeBackend {
     async fn standard_fee(&self) -> Result<StandardFee, BackendError> {
         Ok(StandardFee { zatoshis_per_action: 1_000, estimator_version: 0 })
     }
+}
+
+#[tokio::test]
+async fn streamed_balance_reads_one_set_after_half_close() {
+    let backend = CountingTreeBackend::default();
+    let ctx = EphemeralService::with_backend(&[], None, backend.clone()).await;
+    let server = LocalServer::serve(ctx.service).await;
+    let mut client = Client::connect(server.endpoint.clone()).await.unwrap();
+    let first = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs";
+    let second = "t1at7nVNsv6taLRrNRvnQdtfLNRDfsGc3Ak";
+    let addresses =
+        [first, second, first].map(|address| proto::Address { address: address.into() });
+    let balance = client.get_taddress_balance_stream(tokio_stream::iter(addresses)).await.unwrap();
+    assert_eq!(balance.into_inner().value_zat, 2);
+    assert_eq!(backend.balance_calls.load(Ordering::SeqCst), 1);
+    drop(client);
+    server.stop().await;
 }
 
 #[tokio::test]
