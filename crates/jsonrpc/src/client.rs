@@ -296,22 +296,22 @@ impl RpcClient {
 
             // A rejected or dropped request with cookie auth usually means the node restarted
             // and rotated its cookie. Read the file again before giving up.
-            if !reloaded_cookie
+            let changed = if !reloaded_cookie
                 && self.inner.auth.is_cookie()
                 && matches!(
                     error,
                     RpcError::Unauthorized { .. } | RpcError::ConnectionClosed { .. }
-                )
-            {
+                ) {
                 reloaded_cookie = true;
-                if self.reload_cookie().await {
-                    tracing::info!(method, "remote rpc: cookie changed on disk, retrying");
-                    continue;
-                }
-            }
+                self.reload_cookie().await
+            } else {
+                false
+            };
 
+            // Refresh the client for future calls even if this call might have reached
+            // the node. A refresh never grants an extra attempt.
             let retry = match retries {
-                Retries::Retryable => error.is_retryable(),
+                Retries::Retryable => changed || error.is_retryable(),
                 Retries::Unsent => error.is_unsent(),
             };
             if retry && retry_count < max_retries {
