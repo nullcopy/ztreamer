@@ -140,7 +140,9 @@ impl Replica {
             .wrap_err("check the chain of the remote zakura node")?;
         let state = stage.index_state().await?;
         let first = info.prune_height().unwrap_or(Height::MIN);
-        let Some(source) = self.source.clone().or_else(|| ReplicaSource::published(network)) else {
+        let mutable_only = state.sealed_through().is_none() && state.durable_tip().is_some();
+        let source = self.source.clone().or_else(|| ReplicaSource::published(network));
+        let Some(source) = source.filter(|_| !mutable_only) else {
             // Without an import, catch-up reads blocks starting from the durable tip + 1.
             let next = Height(state.next_height().ok_or_else(|| eyre!("index height overflow"))?);
             ensure!(
@@ -155,7 +157,7 @@ impl Replica {
             info!(
                 %network,
                 next_height = next.0,
-                "no published snapshot for network; skipping import and catching up from node"
+                mutable_only, "skipping snapshot import and catching up from node"
             );
             return Ok(ControlFlow::Continue(()));
         };

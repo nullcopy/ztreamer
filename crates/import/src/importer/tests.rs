@@ -208,6 +208,16 @@ impl Import {
 }
 
 #[tokio::test]
+async fn mutable_only_index_continues_from_the_node() {
+    let import = Import::new(1).await;
+    let state = populate(&import.target, &SourceIndex::records(999), None);
+    let report = import.run().await.unwrap();
+    assert_eq!(report.ranges, 0);
+    assert_eq!(import.target.state().unwrap(), state);
+    assert!(import.server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn an_import_installs_the_same_ranges_and_verifies_them() {
     let import = Import::new(RANGES).await;
 

@@ -311,7 +311,8 @@ impl Importer {
     /// Imports the epochs of the manifest after the sealed tip of the index, as the module
     /// docs give.
     ///
-    /// When the index has no sealed tip, retryable manifest fetch errors are retried under
+    /// A mutable-only index keeps its blocks for direct catch-up from the node.
+    /// For an empty index, retryable manifest fetch errors are retried under
     /// [`StartupRetry`] while observing `shutdown`. When `shutdown` becomes `true`, the importer
     /// stops waiting or completes the epoch that it installs, and the import stops. The import
     /// drops the other epochs. The future is `Send + 'static`. The caller spawns it.
@@ -321,6 +322,10 @@ impl Importer {
     ) -> Result<ImportReport, ImportError> {
         let state = self.blocking(|index| index.state()).await?;
         let sealed = state.sealed_through();
+        // Keep a mutable-only prefix intact. The node can extend it from the durable tip.
+        if sealed.is_none() && state.durable_tip().is_some() {
+            return Ok(ImportReport { stopped: *shutdown.borrow(), ..ImportReport::default() });
+        }
         let Some(manifest) = self.fetch_manifest(sealed, &mut shutdown).await? else {
             return Ok(ImportReport {
                 sealed_through: sealed,
