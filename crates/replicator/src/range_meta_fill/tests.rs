@@ -217,11 +217,9 @@ async fn same_height_deep_reorg_refills_replaced_ranges_for_listing_and_export()
     run.await.unwrap();
 }
 
-/// A deep reorg anchored at the last block of a sealed range deletes and reseals that range with
-/// identical blocks (so both `sealed_through` and the sealed tip hash stay unchanged), yet its
-/// `range_meta` row is dropped and must still be refilled.
+/// A reorg after a complete sealed range keeps its metadata without a refill.
 #[tokio::test]
-async fn same_height_reorg_at_sealed_boundary_refills_deleted_metadata() {
+async fn same_height_reorg_at_sealed_boundary_keeps_metadata() {
     let dir = tempfile::tempdir().unwrap();
     let index = open(&dir);
     let records = empty_records(3_010);
@@ -241,7 +239,7 @@ async fn same_height_reorg_at_sealed_boundary_refills_deleted_metadata() {
         index.latest().unwrap().block::<CompactBlockRecord>(2_999).unwrap().hash,
         common.hash
     );
-    assert_eq!(index.latest().unwrap().range_meta(2_000).unwrap(), None);
+    assert_eq!(range_meta_row(&index, 2_000).entry.end_hash, common.hash);
 
     let next_covered = filler.pass(Some(covered)).await.unwrap();
     assert_eq!(next_covered, reorged.generation());
