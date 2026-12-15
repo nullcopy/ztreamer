@@ -22,9 +22,9 @@ use zakura_chain::{
 };
 
 use ztreamer_chain::{
-    codec::RecordTreeMeta,
+    codec::{CompactBlockRecord, RecordTreeMeta},
     parser::CompactParseError,
-    types::{BlockAtHeightError, RawBlockError},
+    types::{BlockAtHeightError, ParsedCompactBlock, RawBlockError},
 };
 use ztreamer_index::{
     index::{BlockId, EncodedBatch, Index, IndexError, IndexState, WriteBatch},
@@ -311,16 +311,42 @@ impl<'a, S: FinalizedBlockSource> HistoricalPipeline<'a, S> {
         }
 
         let ancestor = BlockId::new(common.height, common.hash);
-        let base = state.with_durable_tip(ancestor, common.end_tree_sizes);
-        let mut builder = OrderedBuilder::new(base, self.config.max_pending_bytes)?;
-        let mut start = different;
+        // Startup has a single writer. Stage one record at a time in its uncommitted pages.
+        // A stopped or failed pass drops the transaction and keeps the previous generation.
+        let result = self.index.repair_mutable_suffix(state.generation(), ancestor, |append| {
+            let mut sizes = common.end_tree_sizes;
+            let mut write = |block: ParsedCompactBlock| {
+                let bytes = CompactBlockRecord::encoded_size_bound(&block.transactions)
+                    .map_err(IngestError::from)?;
+                if bytes > self.config.max_pending_bytes {
+                    return Err(
+                        IngestError::PendingBytes { limit: self.config.max_pending_bytes }.into()
+                    );
+                }
+                let height = block.height;
+                let record = block.into_record(sizes).ok_or(IngestError::TreeSize { height })?;
+                append(&record)?;
+                sizes = record.end_tree_sizes;
+                Ok(())
+            };
+            self.read_replacement(different, target, &mut write)
+        })?;
+        Ok(result.unwrap_or(state))
+    }
+
+    fn read_replacement(
+        &self,
+        mut start: u32,
+        target: BlockId,
+        write: &mut dyn FnMut(ParsedCompactBlock) -> Result<(), PipelineError>,
+    ) -> Result<Option<BlockId>, PipelineError> {
         while start <= target.height {
             if self.stopped() {
-                return Ok(state);
+                return Ok(None);
             }
             let end =
                 start.saturating_add(self.config.source_segment_blocks - 1).min(target.height);
-            let mut segment = SegmentSender::repair(&mut builder, start, end);
+            let mut segment = SegmentSender::repair(write, start, end);
             self.db.process_segment(
                 start,
                 end,
@@ -332,13 +358,13 @@ impl<'a, S: FinalizedBlockSource> HistoricalPipeline<'a, S> {
             segment.finish()?;
             start = end.checked_add(1).ok_or(IngestError::Overflow)?;
         }
-        let records = builder.drain_records(target.height, self.config.max_batch_bytes)?;
-        if records.last().is_none_or(|last| last.hash != target.hash)
-            || self.db.block_hash(target.height)? != Some(target.hash)
-        {
+        if self.stopped() {
+            return Ok(None);
+        }
+        if self.db.block_hash(target.height)? != Some(target.hash) {
             return Err(PipelineError::SourceChanged);
         }
-        Ok(self.index.replace_mutable_suffix(state.generation(), ancestor, records, None)?)
+        Ok(Some(target))
     }
 
     /// Ingests the finalized durable blocks available when this call starts.

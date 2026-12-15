@@ -108,49 +108,36 @@ impl<'env> IndexWriter<'env> {
         self.commit()
     }
 
-    /// Replaces every mutable block after `ancestor` with `records`, seals the complete ranges,
-    /// and commits.
-    pub(crate) fn replace_mutable_suffix(
-        mut self,
-        ancestor: BlockId,
-        records: Vec<CompactBlockRecord>,
-        seal_through: Option<u32>,
-    ) -> Result<IndexState, IndexError> {
+    /// Start a replacement. Readers keep the old generation until the caller commits.
+    pub(crate) fn begin_replacement(mut self, ancestor: BlockId) -> Result<Self, IndexError> {
         let state = self.state();
         if state.sealed_through.is_some_and(|sealed| ancestor.height < sealed) {
             return Err(IndexError::Sealed { height: ancestor.height + 1 });
         }
-        let ancestor_record = self.read(ancestor.height)?;
-        if ancestor_record.hash != ancestor.hash {
-            return Err(IndexError::Replacement { height: ancestor.height });
-        }
-
-        let delete_start = ancestor.height.checked_add(1).ok_or(IndexError::Overflow)?;
-        let mut expected_height = delete_start;
-        let mut previous_hash = ancestor.hash;
-        for record in &records {
-            if record.height != expected_height || record.previous_hash != previous_hash {
-                return Err(IndexError::Replacement { height: expected_height });
-            }
-            expected_height = expected_height.checked_add(1).ok_or(IndexError::Overflow)?;
-            previous_hash = record.hash;
-        }
-
         let old_tip = state.durable_tip.ok_or(IndexError::Metadata)?;
-        if ancestor.height > old_tip.height {
+        let record = self.read(ancestor.height)?;
+        if ancestor.height > old_tip.height || record.hash != ancestor.hash {
             return Err(IndexError::Replacement { height: ancestor.height });
         }
-        self.truncate_trees(ancestor.height, ancestor_record.end_tree_sizes)?;
-        (delete_start..=old_tip.height).try_for_each(|height| self.delete_mutable_block(height))?;
-        records.iter().try_for_each(|record| self.put_block(record))?;
+        let start = ancestor.height.checked_add(1).ok_or(IndexError::Overflow)?;
+        self.truncate_trees(ancestor.height, record.end_tree_sizes)?;
+        (start..=old_tip.height).try_for_each(|height| self.delete_mutable_block(height))?;
+        self.set_tip(ancestor, record.end_tree_sizes);
+        Ok(self)
+    }
 
-        let (tip, tree_sizes) =
-            records.last().map_or((ancestor, ancestor_record.end_tree_sizes), |record| {
-                (BlockId::new(record.height, record.hash), record.end_tree_sizes)
-            });
-        self.set_tip(tip, tree_sizes);
-        self.seal_ranges(seal_through, &mut Vec::new().into_iter().peekable())?;
-        self.commit()
+    /// The caller discards the transaction if a record fails validation or cannot be written.
+    pub(crate) fn append_replacement(
+        &mut self,
+        record: &CompactBlockRecord,
+    ) -> Result<(), IndexError> {
+        let tip = self.state().durable_tip.ok_or(IndexError::Metadata)?;
+        if tip.height.checked_add(1) != Some(record.height) || record.previous_hash != tip.hash {
+            return Err(IndexError::Replacement { height: record.height });
+        }
+        self.put_block(record)?;
+        self.set_tip(BlockId::new(record.height, record.hash), record.end_tree_sizes);
+        Ok(())
     }
 
     /// Rebuilds every physical range that a deep reorg touches, and commits.

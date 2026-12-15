@@ -684,3 +684,53 @@ fn segment_and_commit_spans_are_children_of_the_pass() {
     assert!(!commits.is_empty());
     assert!(commits.iter().all(|span| span["generation"].is_u64()));
 }
+
+#[test]
+fn mutable_repair_can_exceed_the_total_pending_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let mut builder = OrderedBuilder::new(IndexState::default(), 32 * MIB).unwrap();
+    for height in 0..=50 {
+        let mut block = prepared(height);
+        if height > 5 {
+            block.hash = hash(100 + height);
+        }
+        if height > 6 {
+            block.previous_hash = hash(99 + height);
+        }
+        builder.push(block).unwrap();
+    }
+    let old = index.write(builder.build_batch(Some(50), None, 32 * MIB).unwrap().unwrap()).unwrap();
+
+    let source = Fixture::new(60);
+    let bounds = (6..=50)
+        .map(|height| {
+            CompactBlockRecord::encoded_size_bound(&prepared(height).transactions).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let largest = *bounds.iter().max().unwrap();
+    let total = bounds.iter().sum::<usize>();
+    let small = PipelineConfig {
+        max_pending_bytes: 8 * largest,
+        max_batch_bytes: 2 * largest,
+        source_segment_blocks: 4,
+        ..config(2)
+    };
+    assert!(total > small.max_pending_bytes);
+    let tiny = PipelineConfig { max_batch_bytes: 1, max_pending_bytes: largest - 1, ..small };
+    let result = HistoricalPipeline::new(&index, &source, tiny).unwrap().sync();
+    assert!(matches!(result, Err(PipelineError::Ingest(IngestError::PendingBytes { .. }))));
+    assert_eq!(index.state().unwrap(), old);
+    let mut interrupted = Fixture::new(60);
+    interrupted.stop_at = Some(20);
+    let stopped = HistoricalPipeline::new(&index, &interrupted, small)
+        .unwrap()
+        .with_stop(&interrupted.stop)
+        .sync()
+        .unwrap();
+    assert_eq!(stopped, old);
+    assert_eq!(index.state().unwrap(), old);
+
+    HistoricalPipeline::new(&index, &source, small).unwrap().sync().unwrap();
+    verify(&index, source.count);
+}

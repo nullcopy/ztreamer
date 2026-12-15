@@ -18,7 +18,7 @@ use std::{
 };
 
 use ztreamer_chain::{codec::CompactBlockRecord, types::ParsedCompactBlock};
-use ztreamer_index::ingest::{IngestError, OrderedBuilder};
+use ztreamer_index::ingest::IngestError;
 
 use super::PipelineError;
 
@@ -181,14 +181,18 @@ impl std::fmt::Debug for SegmentSender<'_> {
 
 enum Destination<'a> {
     Coordinator(&'a mut ReadAheadSender),
-    Repair(&'a mut OrderedBuilder),
+    Repair(&'a mut dyn FnMut(ParsedCompactBlock) -> Result<(), PipelineError>),
 }
 
 impl<'a> SegmentSender<'a> {
-    /// Stage a replacement in memory. A failed read must leave the entire old branch intact.
-    pub(crate) fn repair(builder: &'a mut OrderedBuilder, start: u32, end: u32) -> Self {
+    /// Send each replacement to the open transaction without buffering a whole segment.
+    pub(crate) fn repair(
+        write: &'a mut dyn FnMut(ParsedCompactBlock) -> Result<(), PipelineError>,
+        start: u32,
+        end: u32,
+    ) -> Self {
         Self {
-            sender: Destination::Repair(builder),
+            sender: Destination::Repair(write),
             next_height: u64::from(start),
             end_height: u64::from(end),
         }
@@ -208,7 +212,7 @@ impl<'a> SegmentSender<'a> {
         self.next_height += 1;
         match &mut self.sender {
             Destination::Coordinator(sender) => sender.send(block),
-            Destination::Repair(builder) => builder.push(block).map_err(Into::into),
+            Destination::Repair(write) => write(block),
         }
     }
 

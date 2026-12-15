@@ -461,11 +461,37 @@ impl Index {
         records: Vec<CompactBlockRecord>,
         seal_through: Option<u32>,
     ) -> Result<IndexState, IndexError> {
-        IndexWriter::start(&self.env, self.tables, base_generation)?.replace_mutable_suffix(
-            ancestor,
-            records,
-            seal_through,
-        )
+        let mut writer = IndexWriter::start(&self.env, self.tables, base_generation)?
+            .begin_replacement(ancestor)?;
+        for record in records {
+            writer.append_replacement(&record)?;
+        }
+        writer.seal_ranges(seal_through, &mut Vec::new().into_iter().peekable())?;
+        writer.commit()
+    }
+
+    /// Replaces the mutable suffix during exclusive startup recovery.
+    ///
+    /// Feed records in order and return the expected target, or `None` to cancel. Propagate
+    /// every write error. The callback holds one LMDB transaction, so it must not start another
+    /// index write. Cancellation or an error discards all staged records.
+    pub fn repair_mutable_suffix<E: From<IndexError>>(
+        &self,
+        base_generation: u64,
+        ancestor: BlockId,
+        feed: impl FnOnce(
+            &mut dyn FnMut(&CompactBlockRecord) -> Result<(), IndexError>,
+        ) -> Result<Option<BlockId>, E>,
+    ) -> Result<Option<IndexState>, E> {
+        let mut writer = IndexWriter::start(&self.env, self.tables, base_generation)?
+            .begin_replacement(ancestor)?;
+        let Some(target) = feed(&mut |record| writer.append_replacement(record))? else {
+            return Ok(None);
+        };
+        if writer.state().durable_tip() != Some(target) {
+            return Err(IndexError::Replacement { height: target.height }.into());
+        }
+        Ok(Some(writer.commit()?))
     }
 
     /// Atomically rebuilds every physical range touched by a deep reorg.
