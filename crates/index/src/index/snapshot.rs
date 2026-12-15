@@ -135,10 +135,20 @@ impl<'index> IndexSnapshot<'index> {
     /// Reads the packed blob of the sealed range that starts at `start`. The bytes are the same
     /// as in `sealed_ranges`. Returns `None` if no sealed range starts at `start`.
     pub fn sealed_range(&self, start: u32) -> Result<Option<Vec<u8>>, IndexError> {
+        Ok(self.sealed_range_bytes(start)?.map(<[u8]>::to_vec))
+    }
+
+    /// Borrows a sealed range for the lifetime of the read transaction.
+    pub(crate) fn sealed_range_bytes(&self, start: u32) -> Result<Option<&[u8]>, IndexError> {
         if start != range_start(start) {
             return Err(IndexError::RangeStart { height: start });
         }
-        Ok(self.tables.sealed_ranges.get(&self.txn, start)?.map(<[u8]>::to_vec))
+        self.tables.sealed_ranges.get(&self.txn, start)
+    }
+
+    /// Borrows the encoded mutable record for the lifetime of the read transaction.
+    pub(crate) fn mutable_bytes(&self, height: u32) -> Result<&[u8], IndexError> {
+        self.tables.mutable_blocks.get(&self.txn, height)?.ok_or(IndexError::Coverage { height })
     }
 
     /// Reads the metadata of the sealed range that starts at `start`, if any was written.

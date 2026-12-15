@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use heed::RwTxn;
 use sapling_crypto::Node as SaplingNode;
 use zakura_chain::block;
-use ztreamer_chain::codec::{CompactBlockRecord, RangeDecoder, TreeSizes};
+use ztreamer_chain::codec::{CompactBlockRecord, RangeDecoder, RecordTreeMeta, TreeSizes};
 use ztreamer_snapshot::{
     manifest_entry::Frontiers,
     pool::{Pool, SubtreeRoot},
@@ -25,6 +25,10 @@ use crate::trees::{TreeExtension, par_map};
 /// About 64 MiB of commitments.
 const MAX_COMMITMENTS: u64 = 1 << 21;
 
+/// Bound encoded input separately from the space for commitments. Admit at least one
+/// whole range or mutable record so that an oversize item cannot stop progress.
+const MAX_INPUT_BYTES: usize = 128 << 20;
+
 /// The most blocks that one extension takes, rounded up to whole sealed ranges.
 const MAX_BLOCKS: u32 = 50 * RANGE_SIZE;
 
@@ -40,10 +44,15 @@ pub(crate) struct TreeRead {
 }
 
 impl TreeRead {
-    /// Reads the blocks after the trees in `snapshot`: about [`MAX_BLOCKS`] blocks or
-    /// [`MAX_COMMITMENTS`] commitments in the sealed ranges, then the mutable blocks. Returns
-    /// `None` if the trees reach the durable tip.
+    /// Reads one bounded batch, or none when the trees reach the durable tip.
     pub(crate) fn read(snapshot: &IndexSnapshot<'_>) -> Result<Option<Self>, IndexError> {
+        Self::read_limited(snapshot, MAX_INPUT_BYTES)
+    }
+
+    fn read_limited(
+        snapshot: &IndexSnapshot<'_>,
+        mut remaining: usize,
+    ) -> Result<Option<Self>, IndexError> {
         let state = snapshot.state();
         let Some(tip) = state.durable_tip() else {
             return Ok(None);
@@ -54,31 +63,43 @@ impl TreeRead {
             return Ok(None);
         }
         let start_sizes = base
-            .map(|through| snapshot.block::<CompactBlockRecord>(through))
+            .map(|through| snapshot.block::<RecordTreeMeta>(through))
             .transpose()?
             .map_or_else(TreeSizes::default, |record| record.end_tree_sizes);
         let run = TreeRun::from_index(snapshot, base, start_sizes)?;
         let mut read = Self { run, sealed: Vec::new(), mutable: Vec::new() };
 
         let last = tip.height.min(first.saturating_add(MAX_BLOCKS - 1));
+        let fits = |height, sizes: TreeSizes| {
+            let added = sizes.checked_sub(start_sizes).ok_or(TreeError::Sizes { height })?;
+            Ok::<_, TreeError>(added.total() <= MAX_COMMITMENTS)
+        };
         let mut height = first;
         while height <= last && state.sealed_through().is_some_and(|sealed| height <= sealed) {
             let start = range_start(height);
-            let blob = snapshot.sealed_range(start)?.ok_or(IndexError::Coverage { height })?;
-            let end = RangeDecoder::new(&blob)?.record(RANGE_SIZE as usize - 1)?;
-            let added = end.end_tree_sizes.checked_sub(start_sizes).map(TreeSizes::total);
-            let added = added.ok_or(TreeError::Sizes { height: end.height })?;
-            if !read.sealed.is_empty() && added > MAX_COMMITMENTS {
+            let blob =
+                snapshot.sealed_range_bytes(start)?.ok_or(IndexError::Coverage { height })?;
+            let end =
+                RangeDecoder::new(blob)?.record_as::<RecordTreeMeta>(RANGE_SIZE as usize - 1)?;
+            if (!fits(end.height, end.end_tree_sizes)? || blob.len() > remaining) && height != first
+            {
                 return Ok(Some(read));
             }
-            read.sealed.push((blob, (height - start) as usize));
+            remaining = remaining.saturating_sub(blob.len());
+            read.sealed.push((blob.to_vec(), (height - start) as usize));
             height = start + RANGE_SIZE;
         }
-        if height <= last {
-            snapshot.read_blocks(height, last, |record| {
-                read.mutable.push(record);
-                true
-            })?;
+        for height in height..=last {
+            let bytes = snapshot.mutable_bytes(height)?;
+            if bytes.len() > remaining && height != first {
+                break;
+            }
+            let record = CompactBlockRecord::decode(bytes)?;
+            if !fits(height, record.end_tree_sizes)? && height != first {
+                break;
+            }
+            remaining = remaining.saturating_sub(bytes.len());
+            read.mutable.push(record);
         }
         Ok(Some(read))
     }
@@ -87,8 +108,8 @@ impl TreeRead {
     /// run in height order.
     pub(crate) fn decode(self, threads: usize) -> Result<TreeRun, IndexError> {
         let Self { mut run, sealed, mutable } = self;
-        for (blob, from) in &sealed {
-            let decoder = RangeDecoder::new(blob)?;
+        for (blob, from) in sealed {
+            let decoder = RangeDecoder::new(&blob)?;
             let records =
                 par_map(RANGE_SIZE as usize - from, threads, |at| decoder.record(from + at));
             for record in records {
@@ -308,6 +329,22 @@ mod tests {
         assert_eq!(commitments, records.last().unwrap().end_tree_sizes.total());
         assert_trees(&index, &records);
         index.latest().unwrap().verify_continuity().unwrap();
+    }
+
+    #[test]
+    fn tree_input_budget_splits_ranges_and_mutable_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let records = (0..2_002).map(|height| record(height, Vec::new())).collect::<Vec<_>>();
+        populate(&index, &records, Some(1_999));
+        // A budget smaller than one item must still make progress on each pass.
+        for end in [999, 1_999, 2_000, 2_001] {
+            let read = TreeRead::read_limited(&index.latest().unwrap(), 1).unwrap().unwrap();
+            let rows = read.decode(1).unwrap().hash(1).unwrap();
+            assert_eq!(rows.end.height, end);
+            index.write_tree_rows(rows).unwrap();
+        }
+        assert_trees(&index, &records);
     }
 
     #[test]
