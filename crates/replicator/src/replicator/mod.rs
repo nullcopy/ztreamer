@@ -126,7 +126,10 @@ impl Replicator for ReplicatorService {
         let (state, filled_through) = self
             .read(move |index| {
                 let index_snapshot = index.snapshot(generation)?;
-                Ok((index_snapshot.state(), index_snapshot.range_meta_filled_through()?))
+                Ok((
+                    index_snapshot.state(),
+                    crate::range_meta_fill::published_prefix(&index_snapshot, |_| {})?,
+                ))
             })
             .await?;
         Ok(Response::new(ExportInfo {
@@ -144,14 +147,17 @@ impl Replicator for ReplicatorService {
     ) -> Result<Response<Self::ListRangesStream>, Status> {
         let generation = self.generation()?;
         let start = request.into_inner().from_start_height;
-        let metas = self
-            .read(move |index| Ok(index.snapshot(generation)?.range_metas_from(start)?))
+        let entries = self
+            .read(move |index| {
+                let mut entries = Vec::new();
+                crate::range_meta_fill::published_prefix(&index.snapshot(generation)?, |entry| {
+                    if entry.start_height >= start {
+                        entries.push(Ok(entry.into()));
+                    }
+                })?;
+                Ok(entries)
+            })
             .await?;
-        let entries = metas
-            .into_iter()
-            .filter(|meta| meta.state != VerifyState::Rejected)
-            .map(|meta| Ok(meta.entry.into()))
-            .collect::<Vec<_>>();
         Ok(Response::new(Box::pin(tokio_stream::iter(entries))))
     }
 
@@ -189,7 +195,7 @@ struct LoadedRange {
 
 impl RangeSnapshot for IndexSnapshot<'_> {
     fn range_meta(&self, start: u32) -> Result<Option<RangeMeta>, IndexError> {
-        Self::range_meta(self, start)
+        crate::range_meta_fill::published_row(self, start)
     }
 
     fn sealed_range(&self, start: u32) -> Result<Option<Vec<u8>>, IndexError> {

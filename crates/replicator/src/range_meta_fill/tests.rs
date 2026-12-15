@@ -393,8 +393,11 @@ async fn subtree_span_checks_indexes_and_heights_and_repairs_old_counts() {
     let mut row = range_meta_row(&index, 0);
     row.entry.subtree_roots.push(root);
     index.put_range_meta(0, &row).unwrap();
+    assert!(published_row(&index.latest().unwrap(), 0).unwrap().is_none());
     filler.pass(None).await.unwrap();
-    assert!(range_meta_row(&index, 0).entry.subtree_roots.is_empty());
+    let snapshot = index.latest().unwrap();
+    assert!(published_row(&snapshot, 0).unwrap().unwrap().entry.subtree_roots.is_empty());
+    assert_eq!(published_prefix(&snapshot, |_| {}).unwrap(), Some(999));
 }
 
 #[test]
@@ -406,4 +409,49 @@ fn subtree_span_covers_the_subtrees_that_complete() {
     assert_eq!(span(65_535, 65_536), Some((0, 1)));
     assert_eq!(span(65_536, 131_071), None);
     assert_eq!(span(10, 200_000), Some((0, 3)));
+}
+
+#[tokio::test]
+async fn failed_repair_hides_an_incomplete_row_from_listing_and_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = Network::Mainnet;
+    let index = open_mainnet(&dir);
+    let records = ztreamer_chain::test_utils::mixed_records(5_000);
+    let initial = ztreamer_index::test_utils::populate(&index, &records, Some(4_999));
+    let filler = filler(&index).await;
+    assert!(matches!(filler.pass(None).await, Err(FillError::Subtrees { start: 4_000 })));
+    // Model an old row written by a filler that accepted an empty subtree reply.
+    let mut row = range_meta_row(&index, 3_000);
+    let read = RangeRead::read(&index, 4_000, Some(row.entry.end_hash)).unwrap();
+    row.entry.start_height = read.start;
+    row.entry.end_height = read.last.height;
+    row.entry.end_tree_sizes = read.last.end_tree_sizes;
+    row.entry.end_hash = read.last.hash;
+    row.entry.blob_len = read.blob_len;
+    row.entry.blob_digest = read.blob_digest;
+    row.attested.as_mut().unwrap().end_hash = read.last.hash;
+    assert!(row.entry.subtree_roots.is_empty());
+    assert_eq!(row.state, VerifyState::Verified);
+    index.put_range_meta(4_000, &row).unwrap();
+    assert!(matches!(filler.pass(None).await, Err(FillError::Subtrees { start: 4_000 })));
+    let (_sender, snapshots) = watch::channel(ServingSnapshot::from(initial));
+    let service = ReplicatorService::new(Arc::clone(&index), snapshots, &network);
+    let mut rows = service
+        .list_ranges(Request::new(ListRangesRequest { from_start_height: 4_000 }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(rows.next().await.is_none());
+    let info = service.get_export_info(Request::new(ProtoEmpty {})).await.unwrap().into_inner();
+    assert_eq!(info.filled_through, Some(3_999));
+    let request = ztreamer_protocol::replicate::GetRangeRequest { start_height: 4_000, offset: 0 };
+    assert_eq!(
+        service.get_range(Request::new(request)).await.err().unwrap().code(),
+        tonic::Code::NotFound
+    );
+    let out = tempfile::tempdir().unwrap();
+    let now = DateTime::from_timestamp(1_792_972_800, 0).unwrap();
+    let writer = SnapshotWriter::new(out.path(), SigningKey::from_bytes(&[7; 32]));
+    let report = SnapshotExport::run(&index, &network, now, &writer).unwrap();
+    assert_eq!((report.ranges, report.missing_rows), (4, 1));
 }

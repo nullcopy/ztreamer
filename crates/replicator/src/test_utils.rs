@@ -43,8 +43,13 @@ pub fn index_with_rows(
                     orchard: Vec::new(),
                     ironwood: Vec::new(),
                 },
+                // Each fixture entry describes one completed Orchard subtree.
+                end_tree_sizes: ztreamer_chain::codec::TreeSizes {
+                    orchard: (start / RANGE_SIZE + 1) << 16,
+                    ..Default::default()
+                },
                 subtree_roots: vec![SubtreeRoot {
-                    index: NoteCommitmentSubtreeIndex(1),
+                    index: NoteCommitmentSubtreeIndex((start / RANGE_SIZE).try_into().unwrap()),
                     root: SubtreeNode::Orchard(orchard::tree::Node::try_from([2; 32]).unwrap()),
                 }],
                 epoch_end,

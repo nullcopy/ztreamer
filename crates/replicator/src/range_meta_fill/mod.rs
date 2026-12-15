@@ -366,18 +366,7 @@ impl Slot {
         (0..=sealed_through)
             .step_by(RANGE_SIZE as usize)
             .map(|start| {
-                let row = index_snapshot.range_meta(start)?.map(|meta| SlotRow {
-                    epoch_end: meta.entry.epoch_end,
-                    end_tree_sizes: meta.entry.end_tree_sizes,
-                    end_hash: meta.entry.end_hash,
-                    roots: Pool::ALL.map(|pool| {
-                        meta.entry
-                            .subtree_roots
-                            .iter()
-                            .filter(|root| root.root.pool() == pool)
-                            .count()
-                    }),
-                });
+                let row = index_snapshot.range_meta(start)?.as_ref().map(SlotRow::from);
                 Ok(Self { start, row })
             })
             .collect()
@@ -391,6 +380,19 @@ struct SlotRow {
     end_tree_sizes: TreeSizes,
     end_hash: block::Hash,
     roots: [usize; 3],
+}
+
+impl From<&RangeMeta> for SlotRow {
+    fn from(meta: &RangeMeta) -> Self {
+        Self {
+            epoch_end: meta.entry.epoch_end,
+            end_tree_sizes: meta.entry.end_tree_sizes,
+            end_hash: meta.entry.end_hash,
+            roots: Pool::ALL.map(|pool| {
+                meta.entry.subtree_roots.iter().filter(|root| root.root.pool() == pool).count()
+            }),
+        }
+    }
 }
 
 impl SlotRow {
@@ -453,6 +455,47 @@ impl RangeRead {
             blob_len: blob.len() as u64,
         })
     }
+}
+
+// A failed repair must leave the old row available to the filler but invisible to readers.
+// Read each row and its predecessor from the same snapshot, including before the first pass.
+pub(crate) fn published_row(
+    snapshot: &IndexSnapshot<'_>,
+    start: u32,
+) -> Result<Option<RangeMeta>, IndexError> {
+    let before = match start.checked_sub(RANGE_SIZE) {
+        Some(height) => {
+            let Some(previous) = snapshot.range_meta(height)? else { return Ok(None) };
+            previous.entry.end_tree_sizes
+        }
+        None => TreeSizes::default(),
+    };
+    Ok(snapshot.range_meta(start)?.filter(|row| publishable(row, before)))
+}
+
+fn publishable(row: &RangeMeta, before: TreeSizes) -> bool {
+    row.state != VerifyState::Rejected && SlotRow::from(row).has_all_roots(before)
+}
+
+/// Visits the contiguous complete prefix without retaining entries the caller skips.
+pub(crate) fn published_prefix(
+    snapshot: &IndexSnapshot<'_>,
+    mut visit: impl FnMut(ManifestEntry),
+) -> Result<Option<u32>, IndexError> {
+    let mut before = TreeSizes::default();
+    let mut through = None;
+    if let Some(sealed) = snapshot.state().sealed_through() {
+        for start in (0..=sealed).step_by(RANGE_SIZE as usize) {
+            let Some(row) = snapshot.range_meta(start)? else { break };
+            if !publishable(&row, before) {
+                break;
+            }
+            before = row.entry.end_tree_sizes;
+            through = Some(row.entry.end_height);
+            visit(row.entry);
+        }
+    }
+    Ok(through)
 }
 
 /// The subtrees of one pool that complete between two tree sizes.
