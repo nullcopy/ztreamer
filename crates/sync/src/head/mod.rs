@@ -25,7 +25,7 @@ mod serving;
 pub use follower::{HeadFollower, HeadFollowerConfig, HeadFollowerError};
 pub use serving::{Readiness, RecoveryActive, ServingSnapshot, SnapshotError};
 
-// Leave time in the normal 30 s attempt for the final hash check and commit.
+// Publish progress regularly on slow nodes. Each source read has a separate deadline.
 const HEAD_READ_TARGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The canonical-head operations Ztreamer needs from Zakura.
@@ -174,8 +174,7 @@ pub async fn poll_canonical_head(
     let retained =
         canonical.checked_sub(1).map(|index| BlockId::new(known[index].height, known[index].hash));
 
-    // Retain a short checked prefix across polls. Waiting for an entire persistence
-    // window can use up the attempt timeout and discard every read on a slow node.
+    // Keep a checked prefix even when a slow node delivers less than a persistence window.
     let started = tokio::time::Instant::now();
     let mut raw = Vec::new();
     let mut expected_parent = retained.map_or(previous_hash, |block| block.hash);

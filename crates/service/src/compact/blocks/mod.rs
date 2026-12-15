@@ -1,6 +1,7 @@
 //! Block and block-range requests, served from the volatile head and the compact index. A
 //! block request by height above the visible tip is served from the node.
 
+mod delivery;
 mod node;
 
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock
 use ztreamer_index::index::IndexError;
 use ztreamer_protocol::{EncodedCompactBlock, proto};
 
-use self::node::node_block;
+use self::{delivery::with_idle_timeout, node::node_block};
 use super::{
     BlockKey, CompactService, RpcStream, ensure_ready, reorganized,
     work_limit::{WorkClass, WorkPermit},
@@ -119,13 +120,13 @@ impl CompactService {
             return self
                 .range_as(request, |record: EncodedBlockRecord| Ok(record.block))
                 .await
-                .map(|(stream, _)| stream);
+                .map(|(stream, _)| with_idle_timeout(stream));
         }
         self.range_as(request, move |record: EncodedBlockRecord| {
             pools.project_encoded_block(&record.block, nullifiers)
         })
         .await
-        .map(|(stream, _)| stream)
+        .map(|(stream, _)| with_idle_timeout(stream))
     }
 
     /// Streams decoded blocks with the requested pool/nullifier projection.
@@ -146,7 +147,7 @@ impl CompactService {
             })
             .await?;
         if !self.range_needs_full_blocks(pools, start, end) {
-            return Ok(blocks);
+            return Ok(with_idle_timeout(blocks));
         }
         let backend = Arc::clone(&self.backend);
         let nu8 = self.nu8_activation_height();
@@ -154,7 +155,7 @@ impl CompactService {
         // Transparent and PQ compact data is deliberately fetched on demand, outside the compact
         // index. Obviously this is extremely slow. Transparent scanning is not a recommended use
         // case.
-        Ok(Box::pin(
+        Ok(with_idle_timeout(Box::pin(
             blocks
                 .then(move |block| {
                     let backend = Arc::clone(&backend);
@@ -180,7 +181,7 @@ impl CompactService {
                     failed = block.is_err();
                     Some(block)
                 }),
-        ))
+        )))
     }
 
     fn pq_compact_active_at(&self, height: u32) -> bool {

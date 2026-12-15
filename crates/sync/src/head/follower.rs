@@ -5,11 +5,12 @@ use std::{sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 use tracing::{Instrument, debug, field::Empty, info, warn};
-use ztreamer_chain::codec::CompactBlockRecord;
-use ztreamer_index::index::{Index, IndexState};
+use zakura_chain::block;
+use ztreamer_chain::{codec::CompactBlockRecord, types::RawIndexBlock};
+use ztreamer_index::index::{BlockId, Index, IndexState};
 
 use super::{
-    CanonicalBlockSource, HeadSyncError, HeadUpdate, reconcile, recover,
+    CanonicalBlockSource, HeadError, HeadSyncError, HeadUpdate, reconcile, recover,
     serving::{Readiness, ServingSnapshot, SnapshotError},
 };
 use crate::pipeline::PipelineConfig;
@@ -17,6 +18,7 @@ use crate::pipeline::PipelineConfig;
 #[derive(Clone, Copy, Debug)]
 pub struct HeadFollowerConfig {
     pub poll_interval: Duration,
+    /// Maximum wait for a single source operation. A reorg can require several hash probes.
     pub attempt_timeout: Duration,
     pub freshness_timeout: Duration,
 }
@@ -174,7 +176,7 @@ impl HeadFollower {
     /// Polls Zakura until `shutdown` becomes true. Source errors are retried.
     pub async fn follow_head(
         &self,
-        mut source: impl CanonicalBlockSource,
+        source: impl CanonicalBlockSource,
         pipeline: PipelineConfig,
         config: HeadFollowerConfig,
         mut shutdown: watch::Receiver<bool>,
@@ -189,6 +191,9 @@ impl HeadFollower {
         }
 
         self.snapshot.send_modify(|view| view.freshness_timeout = config.freshness_timeout);
+        // Both ancestor searches bisect a finite height interval. Restarting the entire
+        // search on a single deadline can discard the same successful probes forever.
+        let mut source = TimedSource { inner: source, timeout: config.attempt_timeout };
         let mut interval = tokio::time::interval(config.poll_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The source failed on the last attempt. A change of this state is an event.
@@ -224,14 +229,8 @@ impl HeadFollower {
                 otel.status_code = Empty,
                 otel.status_description = Empty,
             );
-            let attempt =
-                tokio::time::timeout(config.attempt_timeout, attempt).instrument(poll.clone());
             let result = tokio::select! {
-                result = attempt => {
-                    result
-                        .map_err(|_| "Zakura head attempt timed out".to_owned())
-                        .and_then(|result| result.map_err(|error| error.to_string()))
-                }
+                result = attempt.instrument(poll.clone()) => result.map_err(|error| error.to_string()),
                 changed = shutdown.changed() => {
                     if changed.is_err() || *shutdown.borrow() {
                         return Ok(());
@@ -259,11 +258,39 @@ impl HeadFollower {
     }
 }
 
+struct TimedSource<S> {
+    inner: S,
+    timeout: Duration,
+}
+
+#[tonic::async_trait]
+impl<S: CanonicalBlockSource> CanonicalBlockSource for TimedSource<S> {
+    async fn tip(&mut self) -> Result<Option<BlockId>, HeadError> {
+        read_with_timeout(self.timeout, self.inner.tip()).await
+    }
+
+    async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError> {
+        read_with_timeout(self.timeout, self.inner.block(height)).await
+    }
+
+    async fn block_hash(&mut self, height: u32) -> Result<Option<block::Hash>, HeadError> {
+        read_with_timeout(self.timeout, self.inner.block_hash(height)).await
+    }
+}
+
+async fn read_with_timeout<T>(
+    timeout: Duration,
+    read: impl Future<Output = Result<T, HeadError>>,
+) -> Result<T, HeadError> {
+    tokio::time::timeout(timeout, read)
+        .await
+        .map_err(|_| HeadError::Node("head read timed out".to_owned()))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::head::HeadError;
-    use ztreamer_chain::{test_utils::raw_block, types::RawIndexBlock};
+    use ztreamer_chain::test_utils::raw_block;
     use ztreamer_index::test_utils::open_index;
 
     struct HeadSource(Vec<RawIndexBlock>);
@@ -273,6 +300,16 @@ mod tests {
         async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError> {
             Ok(self.0.get(height as usize).cloned())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_read_still_times_out() {
+        let read = std::future::pending::<Result<(), HeadError>>();
+        let timeout = HeadFollowerConfig::default().attempt_timeout;
+        let started = tokio::time::Instant::now();
+        let error = read_with_timeout(timeout, read).await.unwrap_err();
+        assert_eq!(started.elapsed(), timeout);
+        assert!(error.to_string().contains("timed out"));
     }
 
     #[tokio::test]

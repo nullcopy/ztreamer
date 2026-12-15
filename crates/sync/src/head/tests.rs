@@ -504,3 +504,56 @@ fn only_a_tip_change_makes_a_reconcile_span() {
     assert_eq!(reorg["replaced"], 2);
     assert!(reorg.get("otel.status_code").is_none());
 }
+
+#[tokio::test(start_paused = true)]
+async fn slow_reorg_search_reaches_the_new_tip_across_both_recovery_paths() {
+    use std::{sync::Arc, time::Duration};
+    struct SlowBranch(u32);
+    #[tonic::async_trait]
+    impl CanonicalBlockSource for SlowBranch {
+        async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError> {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok((height <= 152).then(|| raw_branch_block(height, self.0)))
+        }
+    }
+    for fork in [51, 25] {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(open_index(dir.path()));
+        let follower = HeadFollower::new(index.clone(), index.state().unwrap());
+        let mut fast = Source((0..=150).map(raw_block).collect());
+        follower.sync_head(&mut fast, PipelineConfig::default()).await.unwrap();
+        let mut views = follower.subscribe();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let scheduler = follower.follow_head(
+            SlowBranch(fork),
+            PipelineConfig::default(),
+            HeadFollowerConfig::default(),
+            shutdown,
+        );
+        let observe = async {
+            for _ in 0..=153 {
+                views.changed().await.unwrap();
+                let view = views.borrow_and_update().clone();
+                assert!(view.source_error.is_none(), "{:?}", view.source_error);
+                // Applying the scheduler configuration also notifies the old tip.
+                if view.visible_tip == Some(BlockId::new(150, hash(150))) {
+                    continue;
+                }
+                if view.tip_is_fresh() {
+                    assert!(view.ready);
+                    assert_eq!(view.visible_tip, Some(BlockId::new(152, branch_hash(152))));
+                    assert_eq!(view.durable_tip, Some(BlockId::new(142, branch_hash(142))));
+                    stop.send(true).unwrap();
+                    return;
+                }
+            }
+            panic!("follower failed to reach the new tip for fork {fork}");
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(1800), async {
+            tokio::join!(scheduler, observe)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+}

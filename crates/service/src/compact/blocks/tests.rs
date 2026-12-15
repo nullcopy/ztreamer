@@ -200,6 +200,22 @@ async fn range_admission_is_shared_and_releases_on_drop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn idle_range_releases_its_slot_while_active_delivery_renews_it() {
+    let ctx = EphemeralService::sealed_through(200).await;
+    let service = ctx.service.with_max_concurrent_ranges(NonZeroUsize::new(1));
+    let mut stalled = service.encoded_range(range(0, 200), false).await.unwrap();
+    stalled.next().await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    let mut active = service.range(range(0, 200), false).await.unwrap();
+    assert_eq!(stalled.next().await.unwrap().unwrap_err().code(), tonic::Code::DeadlineExceeded);
+    assert!(stalled.next().await.is_none());
+    for height in 0..3 {
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(active.next().await.unwrap().unwrap().height, height);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_full_range_limit_fails_with_unavailable_after_the_admission_timeout() {
     let ctx = EphemeralService::sealed_through(200).await;
     let service = ctx.service.with_max_concurrent_ranges(NonZeroUsize::new(1));
