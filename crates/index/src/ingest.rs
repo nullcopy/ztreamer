@@ -143,6 +143,8 @@ impl OrderedBuilder {
     }
 
     /// Builds a [`WriteBatch`], leaving gaps and depth-0..9 blocks pending.
+    /// The first record must fit the byte target. An open sealable range can run past it,
+    /// up to the pending byte limit. Packing a range uses a separate buffer.
     pub fn build_batch(
         &mut self,
         durable_through: Option<u32>,
@@ -297,15 +299,21 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        for height in RANGE_SIZE / 2..RANGE_SIZE {
+        for height in RANGE_SIZE / 2..=RANGE_SIZE {
             builder.push(parsed(record(height, Vec::new()))).unwrap();
         }
 
         let batch = builder
-            .build_batch(Some(RANGE_SIZE - 1), Some(RANGE_SIZE - 1), 2 * bytes)
+            .build_batch(Some(RANGE_SIZE), Some(RANGE_SIZE - 1), 2 * bytes)
             .unwrap()
             .unwrap();
         assert_eq!(batch.records.len(), RANGE_SIZE as usize);
+        assert_eq!(builder.ready_bytes(), bytes);
+        assert!(matches!(
+            builder.build_batch(Some(RANGE_SIZE), None, bytes - 1),
+            Err(IngestError::BatchBytes { .. })
+        ));
+        assert_eq!(builder.ready_bytes(), bytes);
     }
 
     #[test]
