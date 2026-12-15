@@ -56,7 +56,7 @@ pub struct NodeVersion {
 #[derive(Clone)]
 pub struct CompactService {
     index: Arc<Index>,
-    snapshots: watch::Receiver<ServingSnapshot>,
+    snapshots: Arc<watch::Receiver<ServingSnapshot>>,
     chain_name: Arc<str>,
     backend: Arc<dyn StateBackend>,
     node_version: Arc<NodeVersion>,
@@ -90,7 +90,8 @@ impl CompactService {
     ) -> Self {
         let chain_name = chain_name.into();
         let backend: Arc<dyn StateBackend> = Arc::new(backend);
-        let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend)));
+        let snapshots = Arc::new(snapshots);
+        let mempool = Arc::new(MempoolCache::new(Arc::clone(&backend), Arc::clone(&snapshots)));
         let caches = CacheConfig::default();
         Self {
             index,
@@ -165,7 +166,7 @@ impl CompactService {
 
     /// A receiver for each serving snapshot that the head follower publishes after this call.
     pub(crate) fn subscribe(&self) -> watch::Receiver<ServingSnapshot> {
-        let mut snapshots = self.snapshots.clone();
+        let mut snapshots = self.snapshots.as_ref().clone();
         snapshots.mark_unchanged();
         snapshots
     }
@@ -288,8 +289,7 @@ impl CompactService {
             return Ok(transaction);
         }
 
-        let tip = self.snapshots.borrow().visible_tip;
-        let mempool = self.mempool.snapshot(tip).await?;
+        let mempool = self.mempool.snapshot().await?;
         mempool
             .get(&hash)
             .map(|data| proto::RawTransaction { data: data.to_vec(), height: 0 })

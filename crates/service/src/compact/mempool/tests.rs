@@ -384,6 +384,64 @@ async fn tx_miss_checks_shared_snapshot_without_triggering_backend_poll() {
     assert_eq!(backend.calls(), 2);
 }
 
+// A delayed caller must not change the target after a same-height reorg.
+#[tokio::test(start_paused = true)]
+async fn stale_openers_cannot_redirect_a_live_subscription() {
+    let backend = CountingMempool::new(Vec::new());
+    let (service, heads, _dir) = counting_service(backend.clone());
+    let old = Some(BlockId::new(1, block::Hash([1; 32])));
+    let current = Some(BlockId::new(1, block::Hash([2; 32])));
+    heads.send_modify(|head| head.visible_tip = old);
+    service.mempool.snapshot().await.unwrap();
+    let delayed = service.mempool.snapshot();
+
+    heads.send_modify(|head| head.visible_tip = current);
+    let stalled = backend.stall_next();
+    let opening = service.mempool.subscribe(current);
+    tokio::pin!(opening);
+    assert!(tokio::time::timeout(WAIT, &mut opening).await.is_err());
+    stalled.wait_entered().await;
+    // The old entry is still fresh while the new refresh is in flight.
+    assert_eq!(service.mempool.subscribe(old).await.unwrap_err().code(), tonic::Code::Unavailable);
+    stalled.release();
+    let (initial, mut live) = opening.await.unwrap();
+    assert_eq!(initial.visible_tip, current);
+    assert_eq!(delayed.await.unwrap().visible_tip, current);
+    let next = live.next_snapshot(initial.generation).await.unwrap();
+    assert_eq!(next.visible_tip, current);
+    assert_eq!(backend.calls(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_waits_for_its_own_tip_after_an_earlier_success_or_error() {
+    for fail_first in [false, true] {
+        let backend = CountingMempool::new(Vec::new());
+        let (service, snapshots, _dir) = counting_service(backend.clone());
+        let first = backend.stall_next();
+        let other = service.clone();
+        let old = tokio::spawn(
+            async move { other.mempool_tx(Default::default()).await }.in_current_span(),
+        );
+        first.wait_entered().await;
+        snapshots
+            .send_modify(|view| view.visible_tip = Some(BlockId::new(1, block::Hash([1; 32]))));
+        let second = backend.stall_next();
+        let new = service.mempool_tx(Default::default());
+        tokio::pin!(new);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        if fail_first {
+            backend.fail("old tip");
+        }
+        first.release();
+        second.wait_entered().await;
+        assert_eq!(old.await.unwrap().is_err(), fail_first);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        backend.set(Vec::new());
+        second.release();
+        assert!(new.await.is_ok());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn visible_tip_change_invalidates_cached_mempool_snapshot() {
     let tx1 = sapling_tx();
