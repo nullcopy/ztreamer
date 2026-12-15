@@ -45,11 +45,11 @@ impl CompactService {
                 request.data.len()
             )));
         }
-        let _permit = self.work_limit(WorkClass::SendTransaction).admit().await?;
+        let permit = self.work_limit(WorkClass::SendTransaction).admit().await?;
         // Zakura answers `sendrawtransaction` for bytes that do not parse with this code and
         // the parse error, and `lightwalletd` passes that on.
         let submission = match Transaction::zcash_deserialize(request.data.as_slice()) {
-            Ok(transaction) => self.backend.submit_transaction(transaction).await?,
+            Ok(transaction) => permit.backend(self.backend.submit_transaction(transaction)).await?,
             Err(error) => Submission::Rejected(Rejection::new(
                 LegacyCode::Deserialization.into(),
                 error.to_string(),

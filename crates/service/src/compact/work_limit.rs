@@ -97,8 +97,7 @@ impl WorkLimit {
     /// Waits up to [`WORK_ADMISSION_TIMEOUT`] for a slot, bounding queued waiters to the class
     /// limit so saturated classes fail fast instead of retaining unbounded request memory. The
     /// caller holds the returned [`WorkPermit`] until its work ends (or response stream drops for
-    /// streaming work), and moves or clones it into blocking tasks the service starts. A backend
-    /// controls the lifetime of tasks that it starts internally.
+    /// streaming work). Use [`WorkPermit::backend`] for node calls that start blocking jobs.
     /// Returns an unlimited permit when there is no limit.
     pub(crate) async fn admit(&self) -> Result<WorkPermit, Status> {
         let Some(slots) = &self.slots else {
@@ -214,6 +213,14 @@ impl WorkPermit {
         Self { _permit: None }
     }
 
+    /// Keep a slot across cancellation of backend jobs that use [`ztreamer_backend::spawn_blocking`].
+    pub(crate) async fn backend<F: Future>(&self, request: F) -> F::Output {
+        match &self._permit {
+            Some(permit) => ztreamer_backend::with_work_permit(permit.clone(), request).await,
+            None => request.await,
+        }
+    }
+
     /// Runs `work` on Tokio's blocking pool under the current tracing span while holding a clone
     /// of this permit until the closure finishes, even if the awaiting future is cancelled.
     pub(crate) fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
@@ -300,6 +307,8 @@ pub(crate) enum WorkClass {
     Address,
     /// History producers can wait for clients without occupying the backend address pool.
     AddressHistory,
+    /// Address sets under construction before the client closes its input.
+    BalanceInput,
     /// Uncached `GetTreeState`, `GetLatestTreeState`, and `GetSubtreeRoots` work.
     TreeState,
     /// `GetBlock` and `GetBlockNullifiers` unary lookups.
@@ -317,6 +326,7 @@ impl WorkClass {
             Self::MempoolStream => "mempool_stream",
             Self::Address => "address",
             Self::AddressHistory => "address_history",
+            Self::BalanceInput => "balance_input",
             Self::TreeState => "tree_state",
             Self::UnaryBlock => "unary_block",
             Self::SendTransaction => "send_transaction",
@@ -333,6 +343,7 @@ impl WorkClass {
             | Self::MempoolStream
             | Self::Address
             | Self::AddressHistory
+            | Self::BalanceInput
             | Self::TreeState
             | Self::UnaryBlock => limit.get().saturating_mul(4),
         }
@@ -499,6 +510,7 @@ pub(crate) struct WorkLimiters {
     mempool_streams: WorkLimit,
     address: WorkLimit,
     history: WorkLimit,
+    balance_input: WorkLimit,
     tree_state: WorkLimit,
     unary_block: WorkLimit,
     send_transaction: WorkLimit,
@@ -513,6 +525,7 @@ impl WorkLimiters {
             mempool_streams: WorkLimit::new(WorkClass::MempoolStream, limits.mempool_streams),
             address: WorkLimit::new(WorkClass::Address, limits.address),
             history: WorkLimit::new(WorkClass::AddressHistory, limits.address),
+            balance_input: WorkLimit::new(WorkClass::BalanceInput, limits.address),
             tree_state: WorkLimit::new(WorkClass::TreeState, limits.tree_state),
             unary_block: WorkLimit::new(WorkClass::UnaryBlock, limits.unary_block),
             send_transaction: WorkLimit::new(WorkClass::SendTransaction, limits.send_transaction),
@@ -527,6 +540,7 @@ impl WorkLimiters {
             WorkClass::MempoolStream => &self.mempool_streams,
             WorkClass::Address => &self.address,
             WorkClass::AddressHistory => &self.history,
+            WorkClass::BalanceInput => &self.balance_input,
             WorkClass::TreeState => &self.tree_state,
             WorkClass::UnaryBlock => &self.unary_block,
             WorkClass::SendTransaction => &self.send_transaction,
@@ -555,12 +569,13 @@ mod tests {
     use super::*;
     use crate::test_utils::EphemeralService;
 
-    const ALL_CLASSES: [WorkClass; 8] = [
+    const ALL_CLASSES: [WorkClass; 9] = [
         WorkClass::Ranges,
         WorkClass::Mempool,
         WorkClass::MempoolStream,
         WorkClass::Address,
         WorkClass::AddressHistory,
+        WorkClass::BalanceInput,
         WorkClass::TreeState,
         WorkClass::UnaryBlock,
         WorkClass::SendTransaction,
@@ -591,6 +606,39 @@ mod tests {
             .expect("dropping a permit frees a slot")
             .unwrap();
         assert!(third.is_limited());
+    }
+
+    #[tokio::test]
+    async fn backend_work_holds_the_slot_after_request_cancellation() {
+        for class in [WorkClass::SendTransaction, WorkClass::TreeState] {
+            let limiter = WorkLimit::new(class, NonZeroUsize::new(1));
+            let permit = limiter.admit().await.unwrap();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let (release, finish) = std::sync::mpsc::channel();
+            let request = tokio::spawn(
+                async move {
+                    permit
+                        .backend(async move {
+                            ztreamer_backend::spawn_blocking(move || {
+                                started.send(()).unwrap();
+                                finish.recv().unwrap();
+                            })
+                            .await
+                            .unwrap();
+                        })
+                        .await;
+                }
+                .in_current_span(),
+            );
+            running.await.unwrap();
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            let next = limiter.admit();
+            tokio::pin!(next);
+            assert!(futures_util::poll!(&mut next).is_pending());
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(1), next).await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

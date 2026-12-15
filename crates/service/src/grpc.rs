@@ -1,8 +1,5 @@
 //! gRPC adapter for [`crate::CompactService`].
 
-use std::collections::HashSet;
-
-use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use ztreamer_protocol::{
     EncodedCompactBlock, proto, wire::compact_tx_streamer_server::CompactTxStreamer,
@@ -11,9 +8,6 @@ use ztreamer_protocol::{
 use ztreamer_protocol::RpcStream;
 
 use crate::CompactService;
-
-// Bound per-request stream messages and the deduplication set.
-const MAX_BALANCE_STREAM_ADDRESSES: usize = 10_000;
 
 #[tonic::async_trait]
 impl CompactTxStreamer for CompactService {
@@ -148,24 +142,7 @@ impl CompactTxStreamer for CompactService {
         &self,
         request: Request<tonic::Streaming<proto::Address>>,
     ) -> Result<Response<proto::Balance>, Status> {
-        let mut request = request.into_inner();
-        let mut total_messages = 0usize;
-        let mut seen = HashSet::new();
-        while let Some(address) = request.next().await {
-            if total_messages >= MAX_BALANCE_STREAM_ADDRESSES {
-                return Err(Status::resource_exhausted(format!(
-                    "too many addresses (limit {MAX_BALANCE_STREAM_ADDRESSES})"
-                )));
-            }
-            total_messages += 1;
-            seen.insert(self.parse_address_syntax(&address?.address)?);
-        }
-        // One backend read keeps all addresses at the same tip. Syntax errors above
-        // still take precedence over unsupported address types.
-        if seen.is_empty() {
-            return Ok(Response::new(proto::Balance::default()));
-        }
-        Ok(Response::new(self.taddress_balance_parsed(seen).await?))
+        Ok(Response::new(self.taddress_balance_stream(request.into_inner()).await?))
     }
 
     async fn get_mempool_tx(

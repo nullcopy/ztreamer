@@ -5008,6 +5008,7 @@ version = "0.4.4"
 dependencies = [
  "blake2b_simd",
  "thiserror",
+ "tokio",
  "tonic",
  "zakura-chain",
  "zakura-node-services",

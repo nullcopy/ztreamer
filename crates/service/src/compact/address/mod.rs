@@ -1,16 +1,22 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 use tonic::Status;
 use tracing::Instrument;
 use zakura_chain::block;
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, TransparentAddress};
 use ztreamer_protocol::proto;
 
-use super::{CompactService, RpcStream, work_limit::WorkClass};
+use super::{
+    CompactService, RpcStream,
+    work_limit::{WorkClass, WorkPermit},
+};
+
+const MAX_BALANCE_STREAM_ADDRESSES: usize = 10_000;
+const BALANCE_INPUT_IDLE: Duration = Duration::from_secs(30);
 
 const MAX_UTXO_ADDRESSES: usize = 1_000;
 
@@ -102,7 +108,37 @@ impl CompactService {
         self.taddress_balance_parsed(self.parse_addresses(addresses)?).await
     }
 
-    pub(crate) async fn taddress_balance_parsed(
+    pub(crate) async fn taddress_balance_stream(
+        &self,
+        mut input: impl Stream<Item = Result<proto::Address, Status>> + Unpin,
+    ) -> Result<proto::Balance, Status> {
+        // Bound sets held by unfinished streams separately from backend reads. Count
+        // repeated messages too, even though the balance query uses each address once.
+        let ingestion = self.work_limit(WorkClass::BalanceInput).admit().await?;
+        let mut seen = HashSet::new();
+        for count in 0..=MAX_BALANCE_STREAM_ADDRESSES {
+            let Some(address) = tokio::time::timeout(BALANCE_INPUT_IDLE, input.next())
+                .await
+                .map_err(|_| Status::deadline_exceeded("balance input idle"))?
+            else {
+                break;
+            };
+            if count == MAX_BALANCE_STREAM_ADDRESSES {
+                return Err(Status::resource_exhausted(format!(
+                    "too many addresses (limit {MAX_BALANCE_STREAM_ADDRESSES})"
+                )));
+            }
+            seen.insert(self.parse_address_syntax(&address?.address)?);
+        }
+        drop(ingestion);
+        if seen.is_empty() {
+            return Ok(proto::Balance::default());
+        }
+        // Check support only after parsing all addresses so syntax errors take precedence.
+        self.taddress_balance_parsed(seen).await
+    }
+
+    async fn taddress_balance_parsed(
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<proto::Balance, Status> {
@@ -119,6 +155,14 @@ impl CompactService {
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<Vec<proto::GetAddressUtxosReply>, Status> {
+        let (utxos, _permit) = self.query_utxos(request).await?;
+        utxos.into_iter().map(utxo_reply).collect()
+    }
+
+    async fn query_utxos(
+        &self,
+        request: proto::GetAddressUtxosArg,
+    ) -> Result<(Vec<AddressUtxo>, WorkPermit), Status> {
         if request.addresses.len() > MAX_UTXO_ADDRESSES {
             return Err(Status::invalid_argument(format!(
                 "too many addresses: {} exceeds {MAX_UTXO_ADDRESSES}",
@@ -127,36 +171,41 @@ impl CompactService {
         }
         let addresses = self.parse_addresses(request.addresses)?;
         self.check_address_support(&addresses)?;
-        let _permit = self.work_limit(WorkClass::Address).admit().await?;
-        let utxos = self.backend.address_utxos(addresses).await?;
-        let limit = usize::try_from(request.max_entries).unwrap_or(usize::MAX);
-        utxos
-            .into_iter()
-            .filter(|utxo| u64::from(utxo.height.0) >= request.start_height)
-            .take(if limit == 0 { usize::MAX } else { limit })
-            .map(utxo_reply)
-            .collect()
+        let permit = self.work_limit(WorkClass::Address).admit().await?;
+        let mut utxos = self.backend.address_utxos(addresses).await?;
+        utxos.retain(|utxo| u64::from(utxo.height.0) >= request.start_height);
+        if request.max_entries != 0 {
+            utxos.truncate(usize::try_from(request.max_entries).unwrap_or(usize::MAX));
+        }
+        Ok((utxos, permit))
     }
 
     pub(crate) async fn address_utxos_stream(
         &self,
         request: proto::GetAddressUtxosArg,
     ) -> Result<RpcStream<proto::GetAddressUtxosReply>, Status> {
-        let replies = self.address_utxos(request).await?;
-        // Account for the backing vector and the allocations owned by each reply. A slow
-        // reader holds this reservation until the last reply or disconnect, never a query slot.
-        let mut bytes = replies.capacity() * size_of::<proto::GetAddressUtxosReply>();
-        for reply in &replies {
-            bytes += reply.address.capacity() + reply.txid.capacity() + reply.script.capacity();
-            if let Some(pq) = &reply.pq {
-                bytes += pq.commitment.capacity();
-            }
+        let (utxos, _permit) = self.query_utxos(request).await?;
+        // Reserve before allocating the reply vector or copying any scripts. The backend
+        // owns the original UTXO storage. Drop the reservation on every conversion error.
+        let reserve = |bytes: usize| {
+            let bytes = u32::try_from(bytes)
+                .map_err(|_| Status::resource_exhausted("UTXO response too large"))?;
+            Arc::clone(&self.utxo_buffer_bytes)
+                .try_acquire_many_owned(bytes)
+                .map_err(|_| Status::resource_exhausted("UTXO stream buffer budget exceeded"))
+        };
+        let mut reservation =
+            reserve(utxos.len().saturating_mul(size_of::<proto::GetAddressUtxosReply>()))?;
+        let mut replies = Vec::with_capacity(utxos.len());
+        for utxo in utxos {
+            let address = utxo.address.to_string();
+            let payload = match &utxo.output {
+                AddressUtxoOutput::Legacy(output) => output.lock_script.as_raw_bytes().len(),
+                AddressUtxoOutput::Pq { lock, .. } => lock.commitment.len(),
+            };
+            reservation.merge(reserve(address.capacity() + utxo.outpoint.hash.0.len() + payload)?);
+            replies.push(utxo_reply_with_address(utxo, address)?);
         }
-        let bytes = u32::try_from(bytes)
-            .map_err(|_| Status::resource_exhausted("UTXO response too large"))?;
-        let reservation = Arc::clone(&self.utxo_buffer_bytes)
-            .try_acquire_many_owned(bytes)
-            .map_err(|_| Status::resource_exhausted("UTXO stream buffer budget exceeded"))?;
         let mut pending = Some((reservation, replies.into_iter()));
         Ok(Box::pin(tokio_stream::iter(std::iter::from_fn(move || {
             let (_, replies) = pending.as_mut()?;
@@ -199,6 +248,14 @@ impl CompactService {
 }
 
 fn utxo_reply(utxo: AddressUtxo) -> Result<proto::GetAddressUtxosReply, Status> {
+    let address = utxo.address.to_string();
+    utxo_reply_with_address(utxo, address)
+}
+
+fn utxo_reply_with_address(
+    utxo: AddressUtxo,
+    address: String,
+) -> Result<proto::GetAddressUtxosReply, Status> {
     let index = i32::try_from(utxo.outpoint.index)
         .map_err(|_| Status::data_loss("transparent output index exceeds i32"))?;
     let value_zat = i64::try_from(u64::from(utxo.output.value()))
@@ -215,7 +272,7 @@ fn utxo_reply(utxo: AddressUtxo) -> Result<proto::GetAddressUtxosReply, Status> 
         ),
     };
     Ok(proto::GetAddressUtxosReply {
-        address: utxo.address.to_string(),
+        address,
         txid: utxo.outpoint.hash.0.to_vec(),
         index,
         script,

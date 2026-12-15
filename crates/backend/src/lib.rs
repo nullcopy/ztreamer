@@ -19,6 +19,7 @@ mod state_backend;
 mod submission;
 mod transparent_address;
 mod utxo;
+mod work;
 
 pub use error::BackendError;
 pub use state_backend::{
@@ -28,3 +29,4 @@ pub use state_backend::{
 pub use submission::{Rejection, Submission};
 pub use transparent_address::{ParseTransparentAddressError, PqLock, TransparentAddress};
 pub use utxo::{AddressUtxo, AddressUtxoOutput};
+pub use work::{spawn_blocking, with_work_permit};

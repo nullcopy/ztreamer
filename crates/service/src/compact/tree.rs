@@ -132,7 +132,7 @@ impl CompactService {
                         Some(TreeStateSource::Indexed),
                     ));
                 }
-                self.fetch_backend_tree_state(meta).await
+                permit.backend(self.fetch_backend_tree_state(meta)).await
             })
             .await?;
         Ok((*cached).clone())
@@ -146,8 +146,8 @@ impl CompactService {
         let cached = self
             .tree_state_cache
             .get_or_compute(meta.height, meta.hash, snapshot, || async {
-                let _permit = self.work_limit(WorkClass::TreeState).admit().await?;
-                self.fetch_backend_tree_state(meta).await
+                let permit = self.work_limit(WorkClass::TreeState).admit().await?;
+                permit.backend(self.fetch_backend_tree_state(meta)).await
             })
             .await?;
         Ok((*cached).clone())

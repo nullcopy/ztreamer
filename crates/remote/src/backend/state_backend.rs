@@ -125,7 +125,7 @@ impl StateBackend for RemoteBackend {
             )));
         }
         let span = tracing::Span::current();
-        let trees = tokio::task::spawn_blocking(move || {
+        let trees = ztreamer_backend::spawn_blocking(move || {
             span.in_scope(|| {
                 Ok::<_, BackendError>(TreeState {
                     sapling: RpcTree::from_treestate("Sapling", response.sapling())?,

@@ -146,7 +146,7 @@ where
     T: Send + 'static,
 {
     let span = tracing::Span::current();
-    tokio::task::spawn_blocking(move || span.in_scope(call))
+    ztreamer_backend::spawn_blocking(move || span.in_scope(call))
         .await
         .map_err(|error| BackendError::Unavailable(format!("Zakura task failed: {error}")))
 }

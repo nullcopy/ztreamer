@@ -205,6 +205,29 @@ fn block_filter(address: String) -> proto::TransparentAddressBlockFilter {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_balance_input_frees_capacity_and_does_not_block_unary_queries() {
+    let (service, _dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: None,
+        pq_tx: None,
+        utxos: Vec::new(),
+    });
+    let limits = crate::compact::WorkLimits::default().with_address(std::num::NonZeroUsize::new(1));
+    let service = service.with_work_limits(limits);
+    let (tx, rx) = mpsc::channel(1);
+    tx.send(Ok(proto::Address { address: LEGACY_MAINNET_ADDRESS.into() })).await.unwrap();
+    let idle = service.taddress_balance_stream(ReceiverStream::new(rx));
+    tokio::pin!(idle);
+    assert!(futures_util::poll!(&mut idle).is_pending());
+    let balance = service.taddress_balance(vec![LEGACY_MAINNET_ADDRESS.into()]).await.unwrap();
+    assert_eq!(balance.value_zat, 0);
+    let error = service.taddress_balance_stream(tokio_stream::empty()).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Unavailable);
+    assert_eq!(idle.await.unwrap_err().code(), tonic::Code::DeadlineExceeded);
+    service.taddress_balance_stream(tokio_stream::empty()).await.unwrap();
+}
+
 #[tokio::test]
 async fn utxo_buffer_budget_is_shared_until_disconnect_or_last_reply() {
     let output = AddressUtxo {
@@ -231,6 +254,11 @@ async fn utxo_buffer_budget_is_shared_until_disconnect_or_last_reply() {
     assert!(bytes > 0);
     drop(probe);
     assert_eq!(service.utxo_buffer_bytes.available_permits(), super::UTXO_BUFFER_BYTES);
+    // The vector fits, but the nested bytes do not. Undo the partial reservation.
+    service.utxo_buffer_bytes = Arc::new(tokio::sync::Semaphore::new(bytes - 1));
+    let error = service.address_utxos_stream(request.clone()).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    assert_eq!(service.utxo_buffer_bytes.available_permits(), bytes - 1);
     service.utxo_buffer_bytes = Arc::new(tokio::sync::Semaphore::new(bytes));
     let mut stream = service.address_utxos_stream(request.clone()).await.unwrap();
     let status = service.clone().address_utxos_stream(request.clone()).await.err().unwrap();
