@@ -44,7 +44,7 @@ use ztreamer_index::index::{
 use ztreamer_snapshot::{
     epoch::Epoch as ManifestEpoch,
     manifest_entry::{BlobDigest, Frontiers, ManifestEntry},
-    pool::{PoolRoots, SubtreeNode, SubtreeRoot},
+    pool::{Pool, PoolRoots, SubtreeNode, SubtreeRoot},
 };
 
 use ztreamer_backend::{BackendError, StateBackend, Subtrees};
@@ -62,6 +62,9 @@ pub(crate) enum FillError {
     /// A range blob did not decode.
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// The node did not return every subtree that completed in the range.
+    #[error("inconsistent subtree response for range at {start}")]
+    Subtrees { start: u32 },
     /// The node did not answer.
     #[error(transparent)]
     Backend(#[from] BackendError),
@@ -192,18 +195,22 @@ impl RangeMetaFiller {
 
         let mut epoch = Epoch::default();
         let mut previous_end_hash = None;
+        let mut previous_sizes = TreeSizes::default();
         let mut filled = 0;
         for slot in slots {
             if let Some(row) = slot.row
                 && row.epoch_end == epoch.closes_at(row.end_tree_sizes)
+                && row.has_all_roots(previous_sizes)
             {
                 epoch.advance(row.epoch_end, row.end_tree_sizes);
                 previous_end_hash = Some(row.end_hash);
+                previous_sizes = row.end_tree_sizes;
                 continue;
             }
             let meta = self.fill(slot.start, epoch, previous_end_hash).await?;
             epoch.advance(meta.entry.epoch_end, meta.entry.end_tree_sizes);
             previous_end_hash = Some(meta.entry.end_hash);
+            previous_sizes = meta.entry.end_tree_sizes;
             pending = pending.saturating_sub(1);
             filled += 1;
             Span::current().record("filled", filled);
@@ -278,15 +285,15 @@ impl RangeMetaFiller {
         let mut roots = Vec::new();
         if let Some(span) = SubtreeSpan::between(before.sapling, after.sapling) {
             let subtrees = self.backend.sapling_subtrees(span.first, Some(span.count)).await?;
-            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Sapling));
+            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Sapling)?);
         }
         if let Some(span) = SubtreeSpan::between(before.orchard, after.orchard) {
             let subtrees = self.backend.orchard_subtrees(span.first, Some(span.count)).await?;
-            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Orchard));
+            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Orchard)?);
         }
         if let Some(span) = SubtreeSpan::between(before.ironwood, after.ironwood) {
             let subtrees = self.backend.ironwood_subtrees(span.first, Some(span.count)).await?;
-            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Ironwood));
+            roots.extend(span.roots(subtrees, &heights, SubtreeNode::Ironwood)?);
         }
         Ok(roots)
     }
@@ -359,6 +366,13 @@ impl Slot {
                     epoch_end: meta.entry.epoch_end,
                     end_tree_sizes: meta.entry.end_tree_sizes,
                     end_hash: meta.entry.end_hash,
+                    roots: Pool::ALL.map(|pool| {
+                        meta.entry
+                            .subtree_roots
+                            .iter()
+                            .filter(|root| root.root.pool() == pool)
+                            .count()
+                    }),
                 });
                 Ok(Self { start, row })
             })
@@ -372,6 +386,23 @@ struct SlotRow {
     epoch_end: bool,
     end_tree_sizes: TreeSizes,
     end_hash: block::Hash,
+    roots: [usize; 3],
+}
+
+impl SlotRow {
+    // Older rows can lack roots when the node returned a short response.
+    fn has_all_roots(&self, before: TreeSizes) -> bool {
+        let after = self.end_tree_sizes;
+        self.roots
+            == [
+                (before.sapling, after.sapling),
+                (before.orchard, after.orchard),
+                (before.ironwood, after.ironwood),
+            ]
+            .map(|(start, end)| {
+                SubtreeSpan::between(start, end).map_or(0, |span| usize::from(span.count.0))
+            })
+    }
 }
 
 /// What the index gives for the row of one range. The last record, predecessor check, and digest
@@ -440,17 +471,22 @@ impl SubtreeSpan {
         })
     }
 
-    /// The node's answer for this span. Keeps only the subtrees that end inside `heights`.
+    /// Reject a short or unrelated response so the next pass retries this range.
     fn roots<N>(
         self,
         subtrees: Subtrees<N>,
         heights: &RangeInclusive<block::Height>,
         node: fn(N) -> SubtreeNode,
-    ) -> impl Iterator<Item = SubtreeRoot> {
-        subtrees
+    ) -> Result<impl Iterator<Item = SubtreeRoot>, FillError> {
+        let expected = self.first.0..self.first.0 + self.count.0;
+        if !subtrees.keys().map(|index| index.0).eq(expected)
+            || subtrees.values().any(|subtree| !heights.contains(&subtree.end_height))
+        {
+            return Err(FillError::Subtrees { start: heights.start().0 });
+        }
+        Ok(subtrees
             .into_iter()
-            .filter(|(_, subtree)| heights.contains(&subtree.end_height))
-            .map(move |(index, subtree)| SubtreeRoot { index, root: node(subtree.root) })
+            .map(move |(index, subtree)| SubtreeRoot { index, root: node(subtree.root) }))
     }
 }
 

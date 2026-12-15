@@ -358,6 +358,45 @@ fn an_epoch_closes_at_one_million_commitments() {
     assert!(epoch.closes_at(sizes(2_000_000, 0)));
 }
 
+#[tokio::test]
+async fn missing_subtree_stops_the_verified_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir);
+    let records = ztreamer_chain::test_utils::mixed_records(5_000);
+    ztreamer_index::test_utils::populate(&index, &records, Some(4_999));
+    let filler = filler(&index).await;
+    assert!(matches!(filler.pass(None).await, Err(FillError::Subtrees { start: 4_000 })));
+    assert_eq!(index.latest().unwrap().range_meta_filled_through().unwrap(), Some(3_999));
+}
+
+#[tokio::test]
+async fn subtree_span_checks_indexes_and_heights_and_repairs_old_counts() {
+    let span = SubtreeSpan::between(65_535, 65_536).unwrap();
+    let node = Pool::Sapling.read_node(vec![1; 32].try_into().unwrap()).unwrap();
+    let heights = block::Height(0)..=block::Height(999);
+    let response = |index, height| {
+        let data =
+            zakura_chain::subtree::NoteCommitmentSubtreeData::new(block::Height(height), node);
+        Subtrees::from([(NoteCommitmentSubtreeIndex(index), data)])
+    };
+    let roots = |answer| span.roots(answer, &heights, std::convert::identity);
+    assert!(roots(response(1, 999)).is_err());
+    assert!(roots(response(0, 1_000)).is_err());
+    let root = roots(response(0, 999)).unwrap().next().unwrap();
+
+    // A restart must also check rows that have already been marked verified.
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir);
+    ztreamer_index::test_utils::populate(&index, &empty_records(1_000), Some(999));
+    let filler = filler(&index).await;
+    filler.pass(None).await.unwrap();
+    let mut row = range_meta_row(&index, 0);
+    row.entry.subtree_roots.push(root);
+    index.put_range_meta(0, &row).unwrap();
+    filler.pass(None).await.unwrap();
+    assert!(range_meta_row(&index, 0).entry.subtree_roots.is_empty());
+}
+
 #[test]
 fn subtree_span_covers_the_subtrees_that_complete() {
     let span = |before, after| {
