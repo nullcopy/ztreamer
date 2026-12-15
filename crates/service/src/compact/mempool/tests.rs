@@ -385,6 +385,36 @@ async fn tx_miss_checks_shared_snapshot_without_triggering_backend_poll() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn refresh_waits_for_its_own_tip_after_an_earlier_success_or_error() {
+    for fail_first in [false, true] {
+        let backend = CountingMempool::new(Vec::new());
+        let (service, snapshots, _dir) = counting_service(backend.clone());
+        let first = backend.stall_next();
+        let other = service.clone();
+        let old = tokio::spawn(
+            async move { other.mempool_tx(Default::default()).await }.in_current_span(),
+        );
+        first.wait_entered().await;
+        snapshots
+            .send_modify(|view| view.visible_tip = Some(BlockId::new(1, block::Hash([1; 32]))));
+        let second = backend.stall_next();
+        let new = service.mempool_tx(Default::default());
+        tokio::pin!(new);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        if fail_first {
+            backend.fail("old tip");
+        }
+        first.release();
+        second.wait_entered().await;
+        assert_eq!(old.await.unwrap().is_err(), fail_first);
+        assert!(tokio::time::timeout(WAIT, &mut new).await.is_err());
+        backend.set(Vec::new());
+        second.release();
+        assert!(new.await.is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn visible_tip_change_invalidates_cached_mempool_snapshot() {
     let tx1 = sapling_tx();
     let tx2 = orchard_tx();

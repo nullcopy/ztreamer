@@ -97,7 +97,7 @@ impl MempoolCache {
         if spawn {
             self.spawn_driver();
         }
-        wait_for_generation(&mut rx, target_gen).await
+        wait_for_generation(self, &mut rx, target_gen, visible_tip).await
     }
 
     /// Subscribes a mempool stream for `visible_tip` and returns the initial snapshot along with a
@@ -125,7 +125,7 @@ impl MempoolCache {
             }
             let spawn = !state.driver_running;
             state.driver_running = true;
-            let subscription = MempoolSubscription { cache: Arc::clone(self), rx };
+            let subscription = MempoolSubscription { cache: Arc::clone(self), rx, visible_tip };
             (subscription, initial, target_gen, spawn)
         };
         if spawn {
@@ -197,6 +197,7 @@ pub(crate) struct MempoolEntry {
 pub(crate) struct MempoolSubscription {
     cache: Arc<MempoolCache>,
     rx: watch::Receiver<MempoolUpdate>,
+    visible_tip: Option<BlockId>,
 }
 
 impl MempoolSubscription {
@@ -205,7 +206,7 @@ impl MempoolSubscription {
         &mut self,
         after_generation: u64,
     ) -> Result<Arc<MempoolSnapshot>, Status> {
-        wait_for_generation(&mut self.rx, after_generation).await
+        wait_for_generation(&self.cache, &mut self.rx, after_generation, self.visible_tip).await
     }
 }
 
@@ -320,7 +321,7 @@ impl MempoolDriver {
                     failed_at: now,
                     error: error.clone(),
                 }));
-                MempoolUpdate::Error(error)
+                MempoolUpdate::Error(visible_tip, error)
             }
         };
         self.cache.updates.send_replace(update);
@@ -412,7 +413,7 @@ impl Drop for DriverGuard<'_> {
 enum MempoolUpdate {
     Empty,
     Snapshot(Arc<MempoolSnapshot>),
-    Error(RefreshError),
+    Error(Option<BlockId>, RefreshError),
 }
 
 #[derive(Clone, Debug)]
@@ -433,21 +434,31 @@ impl RefreshError {
 }
 
 async fn wait_for_generation(
+    cache: &MempoolCache,
     rx: &mut watch::Receiver<MempoolUpdate>,
     after_generation: u64,
+    visible_tip: Option<BlockId>,
 ) -> Result<Arc<MempoolSnapshot>, Status> {
     loop {
-        {
-            let update = rx.borrow_and_update();
-            match &*update {
-                MempoolUpdate::Snapshot(snapshot) if snapshot.generation > after_generation => {
+        // The driver can still be finishing a refresh for the previous tip.
+        // Release the watch borrow before taking the driver's state lock.
+        let other_tip = match &*rx.borrow_and_update() {
+            MempoolUpdate::Snapshot(snapshot) if snapshot.generation > after_generation => {
+                if snapshot.visible_tip == visible_tip {
                     return Ok(Arc::clone(snapshot));
                 }
-                MempoolUpdate::Error(error) if error.generation > after_generation => {
+                true
+            }
+            MempoolUpdate::Error(tip, error) if error.generation > after_generation => {
+                if *tip == visible_tip {
                     return Err(error.to_status());
                 }
-                _ => {}
+                true
             }
+            _ => false,
+        };
+        if other_tip && cache.lock_state().visible_tip != visible_tip {
+            return Err(Status::unavailable("mempool refresh superseded by a new tip"));
         }
         if rx.changed().await.is_err() {
             return Err(Status::unavailable("mempool snapshot source stopped"));
