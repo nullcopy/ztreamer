@@ -80,6 +80,8 @@ First, ztreamerd imports sealed ranges from the one `--replicate-from` source. O
 - the `http://` or `https://` base URL of a snapshot; or
 - the `host:port` of a ztreamerd peer. The peer serves the Replicator service on its gRPC listener, without TLS.
 
+A snapshot publisher uses its configured Zakura node for subtree root values. It checks the subtree indices and completion heights. During import, ztreamerd rebuilds the roots from the block commitments and rejects a mismatch.
+
 The import refuses a manifest that the built-in snapshot key did not sign. To import a snapshot of `export-snapshot`, give its 32-byte Ed25519 verification key as hex: `--snapshot-key HEX`. The import also refuses a manifest of a different network or genesis block.
 
 When the index has sealed ranges and the source is out of reach, ztreamerd logs a warning and reads the blocks above the index from the remote node.

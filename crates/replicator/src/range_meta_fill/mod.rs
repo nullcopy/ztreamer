@@ -10,6 +10,10 @@
 //! The filler does not write blocks and does not change the generation. It reads LMDB on a
 //! blocking thread and yields between ranges. The writer and the serving path do not wait for it.
 //!
+//! The publisher trusts its configured node for subtree root values. It checks which subtrees
+//! the range completes and their end heights. Rebuilding the trees here would duplicate the
+//! importer's work. The importer reconstructs each root from the commitments before it commits.
+//!
 //! # Epochs
 //!
 //! An epoch is a group of consecutive ranges. A replica asks the node for the tree state once

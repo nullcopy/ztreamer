@@ -251,7 +251,21 @@ fn a_wrong_start_frontier_is_rejected() {
 }
 
 #[test]
-fn wrong_subtree_roots_are_rejected() {
+fn wrong_subtree_value_at_the_correct_index_is_rejected() {
+    let mut fixture = fixture(1, blocks());
+    let root = &mut fixture.entries[2].subtree_roots[0];
+    root.root = SubtreeNode::Sapling(sapling_crypto::Node::from_bytes([1; 32]).unwrap());
+
+    let result = EpochProof::rebuild(
+        &Epochs::new(&fixture.entries).nth(1).unwrap(),
+        &fixture.blobs,
+        &fixture.start,
+    );
+    assert_rejected(result, Check::SubtreeRoots, 2_999);
+}
+
+#[test]
+fn missing_subtree_roots_are_rejected() {
     let mut fixture = fixture(1, blocks());
     fixture.entries[2].subtree_roots.clear();
 
