@@ -18,7 +18,7 @@ use std::{
 };
 
 use ztreamer_chain::{codec::CompactBlockRecord, types::ParsedCompactBlock};
-use ztreamer_index::ingest::IngestError;
+use ztreamer_index::ingest::{IngestError, OrderedBuilder};
 
 use super::PipelineError;
 
@@ -125,7 +125,11 @@ impl ReadAheadSender {
     /// Starts a segment. The worker must send each height from `start` to `end`, in ascending
     /// order, and then call [`SegmentSender::finish`].
     pub(crate) fn segment(&mut self, start: u32, end: u32) -> SegmentSender<'_> {
-        SegmentSender { sender: self, next_height: u64::from(start), end_height: u64::from(end) }
+        SegmentSender {
+            sender: Destination::Coordinator(self),
+            next_height: u64::from(start),
+            end_height: u64::from(end),
+        }
     }
 
     /// Stops all senders that wait. Use this when a worker fails.
@@ -159,7 +163,7 @@ impl Drop for ReadAheadSender {
 /// must not cause a wait: if the block at `first_missing_height` never comes, all workers wait for
 /// all time.
 pub struct SegmentSender<'a> {
-    sender: &'a mut ReadAheadSender,
+    sender: Destination<'a>,
     /// The height that the worker must send next.
     next_height: u64,
     /// The last height of the segment.
@@ -175,7 +179,21 @@ impl std::fmt::Debug for SegmentSender<'_> {
     }
 }
 
-impl SegmentSender<'_> {
+enum Destination<'a> {
+    Coordinator(&'a mut ReadAheadSender),
+    Repair(&'a mut OrderedBuilder),
+}
+
+impl<'a> SegmentSender<'a> {
+    /// Stage a replacement in memory. A failed read must leave the entire old branch intact.
+    pub(crate) fn repair(builder: &'a mut OrderedBuilder, start: u32, end: u32) -> Self {
+        Self {
+            sender: Destination::Repair(builder),
+            next_height: u64::from(start),
+            end_height: u64::from(end),
+        }
+    }
+
     /// Sends the next block of the segment. The result is an error if the block is not the next
     /// height of the segment, or if the pipeline stopped. The call waits while the read-ahead
     /// budget is spent.
@@ -188,7 +206,10 @@ impl SegmentSender<'_> {
             });
         }
         self.next_height += 1;
-        self.sender.send(block)
+        match &mut self.sender {
+            Destination::Coordinator(sender) => sender.send(block),
+            Destination::Repair(builder) => builder.push(block).map_err(Into::into),
+        }
     }
 
     /// Ends the segment. The result is an error if the worker did not send all its heights.

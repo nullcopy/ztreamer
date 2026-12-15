@@ -220,6 +220,70 @@ fn sequential_parallel_and_skewed_ingestion_match_and_reopen() {
 
 /// The stable-tip loop repeats passes until the tip holds still, and a stop ends it early.
 #[test]
+fn mutable_restart_stages_the_whole_fork_before_replacing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let mut builder = OrderedBuilder::new(IndexState::default(), 32 * MIB).unwrap();
+    for height in 0..=50 {
+        let mut block = prepared(height);
+        if height > 5 {
+            block.hash = hash(100 + height);
+        }
+        if height > 6 {
+            block.previous_hash = hash(99 + height);
+        }
+        builder.push(block).unwrap();
+    }
+    let old = index.write(builder.build_batch(Some(50), None, 32 * MIB).unwrap().unwrap()).unwrap();
+
+    // A read fails in the second segment. The first segment must not be visible.
+    let mut source = Fixture::new(60);
+    source.fail_at = Some(49);
+    let result = HistoricalPipeline::new(&index, &source, config(2)).unwrap().sync();
+    assert!(matches!(result, Err(PipelineError::MissingBody { height: 49 })));
+    assert_eq!(index.state().unwrap(), old);
+
+    source.fail_at = None;
+    HistoricalPipeline::new(&index, &source, config(2)).unwrap().sync().unwrap();
+    verify(&index, source.count);
+}
+
+#[test]
+fn mutable_restart_requires_a_common_ancestor() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let mut builder = OrderedBuilder::new(IndexState::default(), 32 * MIB).unwrap();
+    let mut genesis = prepared(0);
+    genesis.hash = hash(100);
+    builder.push(genesis).unwrap();
+    let old = index.write(builder.build_batch(Some(0), None, 32 * MIB).unwrap().unwrap()).unwrap();
+    let source = Fixture::new(2);
+    let result = HistoricalPipeline::new(&index, &source, config(2)).unwrap().sync();
+    assert!(matches!(result, Err(PipelineError::DurableTipMismatch { height: 0 })));
+    assert_eq!(index.state().unwrap(), old);
+}
+
+#[test]
+fn finalized_tip_mismatch_does_not_replace_sealed_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = open(&dir, 32 * MIB);
+    let mut builder = OrderedBuilder::new(IndexState::default(), 32 * MIB).unwrap();
+    for height in 0..999 {
+        builder.push(prepared(height)).unwrap();
+    }
+    let mut end = prepared(999);
+    end.hash = hash(1_100);
+    builder.push(end).unwrap();
+    let batch = builder.build_batch(Some(999), Some(999), 32 * MIB).unwrap().unwrap();
+    let old = index.write(batch).unwrap();
+    assert_eq!(old.sealed_through(), Some(999));
+    let source = Fixture::new(1_001);
+    let result = HistoricalPipeline::new(&index, &source, config(2)).unwrap().sync();
+    assert!(matches!(result, Err(PipelineError::DurableTipMismatch { height: 999 })));
+    assert_eq!(index.state().unwrap(), old);
+}
+
+#[test]
 fn sync_until_stable_repeats_until_the_tip_holds_still_or_stops() {
     let dir = tempfile::tempdir().unwrap();
     let index = open(&dir, 32 * MIB);

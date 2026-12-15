@@ -16,14 +16,18 @@ use crate::metrics::{PipelineMetrics, SegmentMetrics};
 pub use flow_control::SegmentSender;
 use flow_control::{ReadAheadReceiver, ReadAheadSender};
 
-use zakura_chain::block::{self, Height};
+use zakura_chain::{
+    block::{self, Height},
+    parameters::constants::MAX_BLOCK_REORG_HEIGHT,
+};
 
 use ztreamer_chain::{
+    codec::RecordTreeMeta,
     parser::CompactParseError,
     types::{BlockAtHeightError, RawBlockError},
 };
 use ztreamer_index::{
-    index::{EncodedBatch, Index, IndexError, IndexState, WriteBatch},
+    index::{BlockId, EncodedBatch, Index, IndexError, IndexState, WriteBatch},
     ingest::{IngestError, OrderedBuilder, partial_range_flush_threshold},
 };
 
@@ -273,23 +277,95 @@ impl<'a, S: FinalizedBlockSource> HistoricalPipeline<'a, S> {
         }
     }
 
+    /// A restart can skip the snapshot import when all local rows are mutable. A reorg while
+    /// offline can then put the old tip on a different branch of the now finalized chain.
+    fn repair_mutable_tip(
+        &self,
+        state: IndexState,
+        target: BlockId,
+    ) -> Result<IndexState, PipelineError> {
+        let mismatch = || PipelineError::DurableTipMismatch { height: target.height };
+        if state.sealed_through().is_some() || target.height == 0 {
+            return Err(mismatch());
+        }
+
+        // Require a shared block within the reorg window. Drop each read transaction before RPC.
+        let local =
+            |height| self.index.snapshot(state.generation())?.block::<RecordTreeMeta>(height);
+        let mut common = local(target.height.saturating_sub(MAX_BLOCK_REORG_HEIGHT))?;
+        if self.db.block_hash(common.height)? != Some(common.hash) {
+            return Err(mismatch());
+        }
+        let mut different = target.height;
+        while different - common.height > 1 {
+            let height = common.height.midpoint(different);
+            let block = local(height)?;
+            if self.db.block_hash(height)?.ok_or(PipelineError::SourceChanged)? == block.hash {
+                common = block;
+            } else {
+                different = height;
+            }
+        }
+        if different < self.db.prune_height()? {
+            return Err(PipelineError::MissingBody { height: different });
+        }
+
+        let ancestor = BlockId::new(common.height, common.hash);
+        let base = state.with_durable_tip(ancestor, common.end_tree_sizes);
+        let mut builder = OrderedBuilder::new(base, self.config.max_pending_bytes)?;
+        let mut start = different;
+        while start <= target.height {
+            if self.stopped() {
+                return Ok(state);
+            }
+            let end =
+                start.saturating_add(self.config.source_segment_blocks - 1).min(target.height);
+            let mut segment = SegmentSender::repair(&mut builder, start, end);
+            self.db.process_segment(
+                start,
+                end,
+                (end == target.height).then_some(target.hash),
+                self.config.max_source_bytes,
+                &mut segment,
+                &mut WorkerStats::default(),
+            )?;
+            segment.finish()?;
+            start = end.checked_add(1).ok_or(IngestError::Overflow)?;
+        }
+        let records = builder.drain_records(target.height, self.config.max_batch_bytes)?;
+        if records.last().is_none_or(|last| last.hash != target.hash)
+            || self.db.block_hash(target.height)? != Some(target.hash)
+        {
+            return Err(PipelineError::SourceChanged);
+        }
+        Ok(self.index.replace_mutable_suffix(state.generation(), ancestor, records, None)?)
+    }
+
     /// Ingests the finalized durable blocks available when this call starts.
     pub fn sync(&self) -> Result<IndexState, PipelineError> {
-        // read local resume point
-        let initial_state = self.index.state()?;
-        let durable_tip = initial_state.durable_tip();
-        let start = initial_state.next_height().ok_or(IngestError::Overflow)?;
-
+        let mut initial_state = self.index.state()?;
         let (tip_height, tip_hash) = self.db.tip()?.ok_or(PipelineError::NoSourceTip)?;
-        // The live-head reconciler validates durable records newer than Zakura's finalized tip.
-        if durable_tip.is_some_and(|tip| tip.height > tip_height.0) {
-            return Ok(initial_state);
+        if let Some(tip) = initial_state.durable_tip() {
+            // The live-head reconciler validates records above the finalized tip.
+            if tip.height > tip_height.0 {
+                return Ok(initial_state);
+            }
+            let hash = self
+                .db
+                .block_hash(tip.height)?
+                .ok_or(PipelineError::DurableTipMismatch { height: tip.height })?;
+            if tip.height == tip_height.0 && hash != tip_hash {
+                return Err(PipelineError::SourceChanged);
+            }
+            if hash != tip.hash {
+                initial_state =
+                    self.repair_mutable_tip(initial_state, BlockId::new(tip.height, hash))?;
+                if self.stopped() {
+                    return Ok(initial_state);
+                }
+            }
         }
-        if let Some(durable_tip) = durable_tip
-            && self.db.block_hash(durable_tip.height)?.is_none_or(|hash| hash != durable_tip.hash)
-        {
-            return Err(PipelineError::DurableTipMismatch { height: durable_tip.height });
-        }
+        let start = initial_state.next_height().ok_or(IngestError::Overflow)?;
         if start < self.db.prune_height()? {
             return Err(PipelineError::MissingBody { height: start });
         }
