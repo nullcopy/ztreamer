@@ -48,9 +48,9 @@ pub const DEFAULT_MAX_CONCURRENT_MEMPOOL_STREAMS: NonZeroUsize = NonZeroUsize::n
 /// backend address-index capacity.
 pub const DEFAULT_MAX_CONCURRENT_ADDRESS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
-/// The default number of uncached tree-state and subtree-root requests that run at a time. Cache
-/// and index hits bypass this limit; misses perform remote RPCs, blocking frontier decodes, or
-/// LMDB hash resolution, so 16 tightly bounds miss amplification.
+/// The default number of concurrent tree-state and subtree-root requests that need work.
+/// An in-memory answer bypasses this limit. LMDB lookups, frontier decodes and remote
+/// requests hold a slot until the work ends.
 pub const DEFAULT_MAX_CONCURRENT_TREE_STATE: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 /// The default number of unary block lookups (`GetBlock` and `GetBlockNullifiers`) that run at a
@@ -347,10 +347,6 @@ impl WorkClass {
 /// Each class bounds the requests of that kind that run at a time across all connections and
 /// clones of a service. `None` sets no limit for a class. Start from [`Self::default`] and
 /// override individual classes with the `with_*` builders.
-///
-/// Currently [`Self::ranges`], [`Self::mempool`], and [`Self::unary_block`] are enforced by
-/// `CompactService`; the remaining classes are defined here for follow-up changes that wire them
-/// into their handlers and CLI flags.
 ///
 /// ```
 /// use std::num::NonZeroUsize;
@@ -688,7 +684,7 @@ mod tests {
             .with_address(NonZeroUsize::new(1))
             .with_tree_state(NonZeroUsize::new(1))
             .with_unary_block(NonZeroUsize::new(2))
-            .with_send_transaction(None);
+            .with_send_transaction(NonZeroUsize::new(1));
         let ctx = EphemeralService::empty().await;
         let service = ctx.service.with_work_limits(limits);
         let clone = service.clone();
@@ -701,19 +697,27 @@ mod tests {
         let _tree_held = service.work_limit(WorkClass::TreeState).admit().await.unwrap();
         let _block_a = service.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
         let _block_b = clone.work_limit(WorkClass::UnaryBlock).admit().await.unwrap();
-        assert!(
-            !service.work_limit(WorkClass::SendTransaction).admit().await.unwrap().is_limited()
-        );
+        let _send_held = service.work_limit(WorkClass::SendTransaction).admit().await.unwrap();
 
-        let error = clone.work_limit(WorkClass::MempoolStream).admit().await.unwrap_err();
+        let error = clone
+            .send_transaction(ztreamer_protocol::proto::RawTransaction { data: vec![1], height: 0 })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(error.message().contains("send-transaction"));
+
+        let error = clone.mempool_stream().await.err().unwrap();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("mempool-stream"), "{}", error.message());
 
-        let error = clone.work_limit(WorkClass::Address).admit().await.unwrap_err();
+        let error = clone
+            .taddress_balance(vec!["t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".into()])
+            .await
+            .unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("address"), "{}", error.message());
 
-        let error = clone.work_limit(WorkClass::TreeState).admit().await.unwrap_err();
+        let error = clone.tree_state(Default::default()).await.unwrap_err();
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("tree-state"), "{}", error.message());
     }

@@ -156,10 +156,7 @@ pub struct GrpcLimits {
     /// (`SETTINGS_MAX_CONCURRENT_STREAMS`). It applies to each service on the gRPC listener.
     /// `None` sets no limit.
     pub max_concurrent_streams: Option<NonZeroU32>,
-    /// The server-wide concurrency limits of the wallet service, over all connections. Currently
-    /// [`WorkLimits::ranges`], [`WorkLimits::mempool`], and [`WorkLimits::unary_block`] are
-    /// enforced by the RPC handlers; the remaining classes take effect as follow-up changes wire
-    /// them in.
+    /// The server-wide concurrency limits of the wallet service, over all connections.
     pub work: WorkLimits,
 }
 

@@ -45,6 +45,7 @@ impl CompactService {
                 request.data.len()
             )));
         }
+        let _permit = self.work_limit(WorkClass::SendTransaction).admit().await?;
         // Zakura answers `sendrawtransaction` for bytes that do not parse with this code and
         // the parse error, and `lightwalletd` passes that on.
         let submission = match Transaction::zcash_deserialize(request.data.as_slice()) {
@@ -58,6 +59,7 @@ impl CompactService {
     }
 
     pub(crate) async fn mempool_stream(&self) -> Result<RpcStream<proto::RawTransaction>, Status> {
+        let permit = self.work_limit(WorkClass::MempoolStream).admit().await?;
         let mut snapshots = self.subscribe();
         let tip = {
             let snapshot = snapshots.borrow();
@@ -67,6 +69,7 @@ impl CompactService {
         let (mut current, mut feed) = self.mempool.subscribe(tip).await?;
         let (sender, receiver) = mpsc::channel(1);
         let producer = async move {
+            let _permit = permit;
             // The stream ends when the head follower publishes a new visible tip. While the head
             // is stale or in deep reorg recovery, no new tip comes. Thus the stream fails.
             let tip_changed = async move {

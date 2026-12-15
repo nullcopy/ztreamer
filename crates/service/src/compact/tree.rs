@@ -4,7 +4,6 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::sync::Mutex;
 use tonic::Status;
-use tracing::Span;
 use zakura_chain::{
     block,
     subtree::{NoteCommitmentSubtreeIndex, TRACKED_SUBTREE_HEIGHT},
@@ -16,8 +15,10 @@ use ztreamer_protocol::proto;
 use ztreamer_snapshot::manifest_entry::Frontiers;
 
 use super::{
-    BlockKey, CompactService, RpcStream, ServingSnapshot, cache::TreeStateSource, ensure_ready,
-    ensure_tip_ready, work_limit::WorkPermit,
+    BlockKey, CompactService, RpcStream, ServingSnapshot,
+    cache::TreeStateSource,
+    ensure_ready, ensure_tip_ready,
+    work_limit::{WorkClass, WorkPermit},
 };
 
 /// Per-pool incremental cache of `GetSubtreeRoots` answers from index 0, indexed by
@@ -94,13 +95,17 @@ impl CompactService {
         };
         if let Some(record) = volatile {
             ensure_tip_ready(snapshot)?;
+            if let Some(cached) = self.tree_state_cache.get_by_hash(&record.hash) {
+                return Ok((*cached).clone());
+            }
+            // Acquire before joining the same cache flight as a durable lookup.
+            let _permit = self.work_limit(WorkClass::TreeState).admit().await?;
             let meta = RecordTreeMeta::from_record(record);
             return self.tree_state_from_backend(meta, snapshot).await;
         }
 
-        let meta = self
-            .indexed_record_as::<RecordTreeMeta>(snapshot, key, &WorkPermit::unlimited())
-            .await?;
+        let permit = self.work_limit(WorkClass::TreeState).admit().await?;
+        let meta = self.indexed_record_as::<RecordTreeMeta>(snapshot, key, &permit).await?;
         if let Some(cached) = self.tree_state_cache.get_by_hash(&meta.hash) {
             self.tree_state_cache.record_finalized(meta.height, meta.hash, snapshot);
             return Ok((*cached).clone());
@@ -111,16 +116,14 @@ impl CompactService {
             .get_or_compute(meta.height, meta.hash, snapshot, || async {
                 let index = Arc::clone(&self.index);
                 let generation = snapshot.generation;
-                let span = Span::current();
-                let frontiers = tokio::task::spawn_blocking(move || {
-                    span.in_scope(|| {
+                let frontiers = permit
+                    .spawn_blocking(move || {
                         let reader = index.snapshot(generation)?;
                         reader.tree_frontiers(meta.height, meta.end_tree_sizes)
                     })
-                })
-                .await
-                .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
-                .map_err(Status::from)?;
+                    .await
+                    .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))?
+                    .map_err(Status::from)?;
                 if let Some(frontiers) = frontiers {
                     return Ok((
                         format_tree_state(&self.chain_name, meta, frontiers),
@@ -194,18 +197,18 @@ impl CompactService {
 
         let cache = &self.subtree_roots[protocol as usize];
         let snapshot = self.snapshot();
-        if !snapshot.ready {
-            return self.uncached_subtree_roots(protocol, start, limit, snapshot).await;
-        }
-        if let Some(roots) = cached_for(cache, &snapshot) {
+        if snapshot.ready
+            && let Some(roots) = cached_for(cache, &snapshot)
+        {
             return Ok(roots.slice(start, limit));
         }
 
+        let permit = self.work_limit(WorkClass::TreeState).admit().await?;
         let _refresh = cache.refresh.lock().await;
         let snapshot = self.snapshot();
         if !snapshot.ready {
             drop(_refresh);
-            return self.uncached_subtree_roots(protocol, start, limit, snapshot).await;
+            return self.uncached_subtree_roots(protocol, start, limit, snapshot, &permit).await;
         }
         if let Some(roots) = cached_for(cache, &snapshot) {
             drop(_refresh);
@@ -213,7 +216,7 @@ impl CompactService {
         }
 
         let previous = cache.state.read().unwrap_or_else(PoisonError::into_inner).clone();
-        match self.refresh_subtree_roots(protocol, &snapshot, previous.as_ref()).await? {
+        match self.refresh_subtree_roots(protocol, &snapshot, previous.as_ref(), &permit).await? {
             Some(roots) => {
                 *cache.state.write().unwrap_or_else(PoisonError::into_inner) = Some(roots.clone());
                 drop(_refresh);
@@ -221,7 +224,7 @@ impl CompactService {
             }
             None => {
                 drop(_refresh);
-                self.uncached_subtree_roots(protocol, start, limit, snapshot).await
+                self.uncached_subtree_roots(protocol, start, limit, snapshot, &permit).await
             }
         }
     }
@@ -232,9 +235,10 @@ impl CompactService {
         start: NoteCommitmentSubtreeIndex,
         limit: Option<NoteCommitmentSubtreeIndex>,
         snapshot: ServingSnapshot,
+        permit: &WorkPermit,
     ) -> Result<RpcStream<proto::SubtreeRoot>, Status> {
         let subtrees = self.node_subtrees(protocol, start, limit).await?;
-        Ok(Box::pin(tokio_stream::iter(self.completing_roots(subtrees, snapshot).await?)))
+        Ok(Box::pin(tokio_stream::iter(self.completing_roots(subtrees, snapshot, permit).await?)))
     }
 
     async fn refresh_subtree_roots(
@@ -242,9 +246,10 @@ impl CompactService {
         protocol: proto::ShieldedProtocol,
         snapshot: &ServingSnapshot,
         previous: Option<&CachedRoots>,
+        permit: &WorkPermit,
     ) -> Result<Option<CachedRoots>, Status> {
         let valid_prefix = match previous {
-            Some(prev) => match self.valid_prefix(prev, snapshot).await? {
+            Some(prev) => match self.valid_prefix(prev, snapshot, permit).await? {
                 Some(prefix) => prefix,
                 None => return Ok(None),
             },
@@ -298,7 +303,7 @@ impl CompactService {
             (None, true) => Arc::default(),
             (prev, false) => {
                 let Ok(resolved) = self
-                    .completing_roots(tail, snapshot.clone())
+                    .completing_roots(tail, snapshot.clone(), permit)
                     .await?
                     .into_iter()
                     .collect::<Result<Vec<_>, _>>()
@@ -324,6 +329,7 @@ impl CompactService {
         &self,
         previous: &CachedRoots,
         snapshot: &ServingSnapshot,
+        permit: &WorkPermit,
     ) -> Result<Option<usize>, Status> {
         if previous.roots.is_empty() {
             return Ok(Some(0));
@@ -333,12 +339,10 @@ impl CompactService {
         }
         let (index, snapshot, roots) =
             (Arc::clone(&self.index), snapshot.clone(), Arc::clone(&previous.roots));
-        let span = Span::current();
-        tokio::task::spawn_blocking(move || {
-            span.in_scope(|| valid_prefix_in_view(Some(&index), &snapshot, &roots))
-        })
-        .await
-        .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))
+        permit
+            .spawn_blocking(move || valid_prefix_in_view(Some(&index), &snapshot, &roots))
+            .await
+            .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))
     }
 
     async fn node_subtrees(
@@ -376,30 +380,31 @@ impl CompactService {
         &self,
         subtrees: Vec<(usize, Vec<u8>, u32)>,
         snapshot: ServingSnapshot,
+        permit: &WorkPermit,
     ) -> Result<Vec<Result<proto::SubtreeRoot, Status>>, Status> {
         let index = Arc::clone(&self.index);
-        let span = Span::current();
-        tokio::task::spawn_blocking(move || {
-            let _span = span.entered();
-            let (mut reader, mut answer) = (None, Vec::with_capacity(subtrees.len()));
-            for (_, root_hash, height) in subtrees {
-                let hash = match snapshot.volatile(height) {
-                    Some(block) => Ok(block.hash),
-                    None => indexed_hash(&index, snapshot.generation, &mut reader, height),
-                };
-                let Ok(hash) = hash.map_err(|error| answer.push(Err(Status::from(error)))) else {
-                    break;
-                };
-                answer.push(Ok(proto::SubtreeRoot {
-                    root_hash,
-                    completing_block_hash: hash.0.to_vec(),
-                    completing_block_height: u64::from(height),
-                }));
-            }
-            answer
-        })
-        .await
-        .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))
+        permit
+            .spawn_blocking(move || {
+                let (mut reader, mut answer) = (None, Vec::with_capacity(subtrees.len()));
+                for (_, root_hash, height) in subtrees {
+                    let hash = match snapshot.volatile(height) {
+                        Some(block) => Ok(block.hash),
+                        None => indexed_hash(&index, snapshot.generation, &mut reader, height),
+                    };
+                    let Ok(hash) = hash.map_err(|error| answer.push(Err(Status::from(error))))
+                    else {
+                        break;
+                    };
+                    answer.push(Ok(proto::SubtreeRoot {
+                        root_hash,
+                        completing_block_hash: hash.0.to_vec(),
+                        completing_block_height: u64::from(height),
+                    }));
+                }
+                answer
+            })
+            .await
+            .map_err(|error| Status::unavailable(format!("LMDB reader failed: {error}")))
     }
 }
 

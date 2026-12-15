@@ -308,9 +308,12 @@ async fn disconnected_stream_ends_immediately_while_backend_is_stalled() {
     let backend = CountingMempool::new(Vec::new());
     let (service, snapshots, _dir) = counting_service(backend.clone());
 
+    let service =
+        service.with_work_limits(WorkLimits::default().with_mempool_streams(NonZeroUsize::new(1)));
     let stream = service.mempool_stream().await.unwrap();
     assert_eq!(backend.calls(), 1);
     assert_eq!(snapshots.receiver_count(), 2);
+    assert!(tokio::time::timeout(Duration::ZERO, service.clone().mempool_stream()).await.is_err());
 
     // Stall the next periodic refresh inside the backend.
     let gate = backend.stall_next();
@@ -328,6 +331,8 @@ async fn disconnected_stream_ends_immediately_while_backend_is_stalled() {
         1,
         "stream task must exit immediately on disconnect without waiting for the backend"
     );
+
+    let _slot = service.work_limit(WorkClass::MempoolStream).admit().await.unwrap();
 
     // Once the stalled backend call eventually returns, the idle driver exits cleanly.
     gate.release();
