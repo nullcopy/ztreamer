@@ -949,3 +949,18 @@ async fn unary_block_lookups_enforce_shared_work_admission() {
         assert!(error.message().contains("unary-block"), "{}", error.message());
     }
 }
+
+#[tokio::test]
+async fn range_checks_freshness_after_waiting_for_a_slot() {
+    let ctx = EphemeralService::sealed_through(200).await;
+    ctx.follower.publish_head(ctx.state, vec![record(201)]).unwrap();
+    let service = ctx.service.with_max_concurrent_ranges(NonZeroUsize::new(1));
+    let held = service.encoded_range(range(0, 1), false).await.unwrap();
+    let waiting = service.encoded_range(range(200, 201), false);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    ctx.follower.mark_source_failure("offline".to_owned(), Duration::ZERO);
+    drop(held);
+    assert_eq!(waiting.await.err().unwrap().code(), tonic::Code::Unavailable);
+    assert!(service.encoded_range(range(0, 1), false).await.is_ok());
+}

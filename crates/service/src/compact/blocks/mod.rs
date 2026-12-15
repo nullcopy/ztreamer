@@ -199,6 +199,9 @@ impl CompactService {
         project: impl Fn(T) -> Result<B, Status> + Send + 'static,
     ) -> Result<(RpcStream<B>, WorkPermit), Status> {
         let (start, end) = range_heights(&request)?;
+        // Check the view after admission. Once admitted, the range stays on this snapshot
+        // so an in-progress response cannot mix blocks from different tips.
+        let permit = self.work_limit(WorkClass::Ranges).admit().await?;
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
         let visible_tip =
@@ -216,7 +219,6 @@ impl CompactService {
         {
             return Err(Status::unavailable("canonical head source is stale"));
         }
-        let permit = self.work_limit(WorkClass::Ranges).admit().await?;
         let stream_permit = permit.clone();
         let index = Arc::clone(&self.index);
         let ascending = start <= end;

@@ -139,28 +139,54 @@ fn unchanged_tip_skips_suffix_reads() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_source_advances_before_the_attempt_times_out() {
+    use std::{sync::Arc, time::Duration};
+
     struct SlowSource;
 
     #[tonic::async_trait]
     impl CanonicalBlockSource for SlowSource {
         async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError> {
-            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-            Ok(Some(raw_block(height)))
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok((height <= 14).then(|| raw_block(height)))
         }
     }
 
+    // Eleven reads alone would exceed the default 30-second attempt timeout. Start
+    // empty and exercise both the first durable write and subsequent suffix updates.
     let dir = tempfile::tempdir().unwrap();
-    let index = std::sync::Arc::new(open_index(dir.path()));
+    let index = Arc::new(open_index(dir.path()));
     let follower = HeadFollower::new(index.clone(), index.state().unwrap());
-    let state = tokio::time::timeout(
-        HeadFollowerConfig::default().attempt_timeout,
-        follower.sync_head(&mut SlowSource, PipelineConfig::default()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert!(state.durable_tip().is_some());
-    assert!(!follower.readiness().tip);
+    let mut views = follower.subscribe();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let progress = async {
+        let mut previous = None;
+        for _ in 0..=14 {
+            views.changed().await.unwrap();
+            let view = views.borrow_and_update().clone();
+            assert!(view.source_error.is_none());
+            let Some(tip) = view.visible_tip else { continue };
+            assert!(previous.is_none_or(|height| tip.height > height));
+            previous = Some(tip.height);
+            assert_eq!(view.tip_is_fresh(), tip.height == 14);
+            if tip.height == 14 {
+                assert_eq!(view.durable_tip.unwrap().height, 14 - PERSIST_DEPTH);
+                stop.send(true).unwrap();
+                return;
+            }
+        }
+        panic!("slow follower did not reach the tip");
+    };
+    let run = follower.follow_head(
+        SlowSource,
+        PipelineConfig::default(),
+        HeadFollowerConfig::default(),
+        shutdown,
+    );
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(180), async { tokio::join!(run, progress) })
+            .await
+            .unwrap();
+    result.unwrap();
 }
 
 #[tokio::test]

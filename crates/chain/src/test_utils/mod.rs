@@ -61,17 +61,7 @@ pub fn record(height: u32, transactions: Vec<CompactTransaction>) -> CompactBloc
 
 /// Converts a record into the parser output that produces it, with matching tree additions.
 pub fn parsed(record: CompactBlockRecord) -> ParsedCompactBlock {
-    let additions = record.additions();
-    ParsedCompactBlock {
-        height: record.height,
-        hash: record.hash,
-        previous_hash: record.previous_hash,
-        time: record.time,
-        sapling_additions: additions.sapling,
-        orchard_additions: additions.orchard,
-        ironwood_additions: additions.ironwood,
-        transactions: record.transactions,
-    }
+    record.into()
 }
 
 /// `count` records with a mix of empty, small and heavy blocks and running tree sizes.

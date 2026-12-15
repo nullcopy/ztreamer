@@ -197,6 +197,22 @@ impl ParsedCompactBlock {
     }
 }
 
+impl From<CompactBlockRecord> for ParsedCompactBlock {
+    fn from(record: CompactBlockRecord) -> Self {
+        let additions = record.additions();
+        Self {
+            height: record.height,
+            hash: record.hash,
+            previous_hash: record.previous_hash,
+            time: record.time,
+            sapling_additions: additions.sapling,
+            orchard_additions: additions.orchard,
+            ironwood_additions: additions.ironwood,
+            transactions: record.transactions,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

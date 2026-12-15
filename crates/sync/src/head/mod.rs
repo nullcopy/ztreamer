@@ -174,7 +174,8 @@ pub async fn poll_canonical_head(
     let retained =
         canonical.checked_sub(1).map(|index| BlockId::new(known[index].height, known[index].hash));
 
-    // Always collect enough new blocks for durable progress on a slow source.
+    // Retain a short checked prefix across polls. Waiting for an entire persistence
+    // window can use up the attempt timeout and discard every read on a slow node.
     let started = tokio::time::Instant::now();
     let mut raw = Vec::new();
     let mut expected_parent = retained.map_or(previous_hash, |block| block.hash);
@@ -185,7 +186,7 @@ pub async fn poll_canonical_head(
     const { assert!(MAX_BLOCK_REORG_HEIGHT > SEAL_DEPTH + PERSIST_DEPTH) };
     let more = loop {
         if height - start == MAX_BLOCK_REORG_HEIGHT
-            || (raw.len() > PERSIST_DEPTH as usize && started.elapsed() >= HEAD_READ_TARGET)
+            || (!raw.is_empty() && started.elapsed() >= HEAD_READ_TARGET)
         {
             break source.block_hash(height).await?.is_some();
         }
@@ -262,16 +263,16 @@ async fn reconcile(
         otel.status_description = Empty,
     );
     let reconcile = async {
-        match old_tip {
-            None => match sync_extension_once(index, source, state, config).await {
-                Err(HeadSyncError::Head(HeadError::Anchor { height })) => {
-                    Err(HeadSyncError::DeepReorg { height })
-                }
-                result => result,
-            },
-            Some(old_tip) => {
-                replace_suffix(index, source, current_head, config, old_tip.height).await
+        if let Some(old_tip) = old_tip
+            && state.durable_tip().is_some()
+        {
+            return replace_suffix(index, source, current_head, config, old_tip.height).await;
+        }
+        match sync_extension_once(index, source, state, current_head, config).await {
+            Err(HeadSyncError::Head(HeadError::Anchor { height })) => {
+                Err(HeadSyncError::DeepReorg { height })
             }
+            result => result,
         }
     };
     let result = reconcile.instrument(span.clone()).await;
@@ -447,19 +448,34 @@ async fn sync_extension_once(
     index: &Index,
     source: &mut impl CanonicalBlockSource,
     mut state: IndexState,
+    current_head: &[CompactBlockRecord],
     config: PipelineConfig,
 ) -> Result<HeadUpdate, HeadSyncError> {
     let start = state.next_height().ok_or(IngestError::Overflow)?;
     let previous_hash = state.durable_tip().map_or(GENESIS_PREVIOUS_BLOCK_HASH, |tip| tip.hash);
-    let suffix = poll_canonical_head(source, start, previous_hash, &[]).await?;
-    let prepared = suffix.blocks;
-    let Some(visible_tip) = prepared.last().map(|block| block.height) else {
+    let suffix = poll_canonical_head(source, start, previous_hash, current_head).await?;
+    if !current_head.is_empty() && suffix.retained.is_none() {
+        return Err(HeadSyncError::NoCommonAncestor);
+    }
+    // Before genesis is durable, the previous poll may have collected fewer than
+    // PERSIST_DEPTH blocks. Reuse only the prefix whose hashes the node confirmed.
+    let retained = current_head
+        .iter()
+        .take_while(|block| suffix.retained.is_some_and(|last| block.height <= last.height))
+        .cloned()
+        .map(ParsedCompactBlock::from);
+    let Some(visible_tip) = suffix
+        .blocks
+        .last()
+        .map(|block| block.height)
+        .or_else(|| suffix.retained.map(|tip| tip.height))
+    else {
         return Ok(HeadUpdate { state, head: Some(Vec::new()), more: false });
     };
     let durable_through = visible_tip.checked_sub(PERSIST_DEPTH);
     let seal_through = visible_tip.checked_sub(SEAL_DEPTH);
     let mut builder = OrderedBuilder::new(state, config.max_pending_bytes)?;
-    for block in prepared {
+    for block in retained.chain(suffix.blocks) {
         builder.push(block)?;
     }
 
