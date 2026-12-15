@@ -384,6 +384,34 @@ async fn tx_miss_checks_shared_snapshot_without_triggering_backend_poll() {
     assert_eq!(backend.calls(), 2);
 }
 
+// A delayed caller must not change the target after a same-height reorg.
+#[tokio::test(start_paused = true)]
+async fn stale_openers_cannot_redirect_a_live_subscription() {
+    let backend = CountingMempool::new(Vec::new());
+    let (service, heads, _dir) = counting_service(backend.clone());
+    let old = Some(BlockId::new(1, block::Hash([1; 32])));
+    let current = Some(BlockId::new(1, block::Hash([2; 32])));
+    heads.send_modify(|head| head.visible_tip = old);
+    service.mempool.snapshot().await.unwrap();
+    let delayed = service.mempool.snapshot();
+
+    heads.send_modify(|head| head.visible_tip = current);
+    let stalled = backend.stall_next();
+    let opening = service.mempool.subscribe(current);
+    tokio::pin!(opening);
+    assert!(tokio::time::timeout(WAIT, &mut opening).await.is_err());
+    stalled.wait_entered().await;
+    // The old entry is still fresh while the new refresh is in flight.
+    assert_eq!(service.mempool.subscribe(old).await.unwrap_err().code(), tonic::Code::Unavailable);
+    stalled.release();
+    let (initial, mut live) = opening.await.unwrap();
+    assert_eq!(initial.visible_tip, current);
+    assert_eq!(delayed.await.unwrap().visible_tip, current);
+    let next = live.next_snapshot(initial.generation).await.unwrap();
+    assert_eq!(next.visible_tip, current);
+    assert_eq!(backend.calls(), 3);
+}
+
 #[tokio::test(start_paused = true)]
 async fn refresh_waits_for_its_own_tip_after_an_earlier_success_or_error() {
     for fail_first in [false, true] {
