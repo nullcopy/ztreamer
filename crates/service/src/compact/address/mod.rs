@@ -96,6 +96,7 @@ impl CompactService {
         &self,
         addresses: HashSet<TransparentAddress>,
     ) -> Result<proto::Balance, Status> {
+        self.check_address_support(&addresses)?;
         let balance = self.backend.address_balance(addresses).await?;
         Ok(proto::Balance {
             value_zat: i64::try_from(u64::from(balance))
@@ -114,6 +115,7 @@ impl CompactService {
             )));
         }
         let addresses = self.parse_addresses(request.addresses)?;
+        self.check_address_support(&addresses)?;
         let utxos = self.backend.address_utxos(addresses).await?;
         let limit = usize::try_from(request.max_entries).unwrap_or(usize::MAX);
         utxos
@@ -128,16 +130,16 @@ impl CompactService {
         &self,
         addresses: impl IntoIterator<Item = String>,
     ) -> Result<HashSet<TransparentAddress>, Status> {
-        let parsed: HashSet<TransparentAddress> = addresses
-            .into_iter()
-            .map(|address| self.parse_address_syntax(&address))
-            .collect::<Result<_, _>>()?;
+        addresses.into_iter().map(|address| self.parse_address_syntax(&address)).collect()
+    }
+
+    fn check_address_support(&self, parsed: &HashSet<TransparentAddress>) -> Result<(), Status> {
         if !self.backend.supports_pq_transparent() && parsed.iter().any(TransparentAddress::is_pq) {
             return Err(Status::unimplemented(
                 "post-quantum transparent addresses are not supported by this backend",
             ));
         }
-        Ok(parsed)
+        Ok(())
     }
 
     pub(crate) fn parse_address_syntax(&self, address: &str) -> Result<TransparentAddress, Status> {

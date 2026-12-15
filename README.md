@@ -140,7 +140,8 @@ ztreamerd implements all `lightwallet-protocol` methods, with these differences:
 
 - `GetBlock` does not send legacy transparent data (`vin`/`vout`). Current wallets do not use it. With `--pq-compact-support`, `GetBlock`, `GetBlockRange`, and `GetMempoolTx` serve post-quantum transparent data (`pqVin`/`pqVout`) on demand from the node without building a separate index, and `GetLightdInfo` reports `pqCompactSupport = true`.
 - `GetBlockRange` accepts transparent and (with `--pq-compact-support`) post-quantum transparent filters, but these requests do not use the index. Do not use ztreamerd for transparent scans.
-- `GetTaddressBalanceStream` accepts a maximum of 10,000 distinct addresses in one request. It counts a repeated address one time. One more distinct address gives `ResourceExhausted`.
+- `GetTaddressBalanceStream` accepts up to 10,000 messages per request.
+  Repeated addresses count toward the limit. Each address contributes to the balance once.
 
 In the embedded mode, ztreamerd serves 24 of the 27 JSON-RPC requests of Zaino direct mode. It does not serve `getblockdeltas`, `getspentinfo` and `gettxoutsetinfo`.
 
