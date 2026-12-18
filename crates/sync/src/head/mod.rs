@@ -11,7 +11,7 @@ use ztreamer_blocking::BlockingTaskCancelled;
 use crate::pipeline::PipelineConfig;
 use ztreamer_chain::{
     codec::CompactBlockRecord,
-    parser::{CompactParseError, parse_block},
+    parser::{CompactParseError, RawBlockParseError, parse_block},
     types::{BlockAtHeightError, ParsedCompactBlock, RawBlockError, RawIndexBlock},
 };
 use ztreamer_index::{
@@ -40,6 +40,19 @@ pub trait CanonicalBlockSource: Send {
     }
 
     async fn block(&mut self, height: u32) -> Result<Option<RawIndexBlock>, HeadError>;
+
+    /// The parsed compact block at `height`, or `None` when the source has no block at that
+    /// height.
+    ///
+    /// The default reads [`block`](Self::block) and parses it with [`parse_block`]. Sources that
+    /// already hold a decoded block or raw bytes override this to avoid re-serialization or
+    /// parsing on the async worker thread.
+    async fn parsed_block(&mut self, height: u32) -> Result<Option<ParsedCompactBlock>, HeadError> {
+        let Some(block) = self.block(height).await? else {
+            return Ok(None);
+        };
+        Ok(Some(parse_block(&block)?))
+    }
 
     /// The hash of the canonical block at `height`, or `None` when the source has no block at
     /// that height.
@@ -91,6 +104,15 @@ impl From<BlockAtHeightError> for HeadError {
         match error {
             BlockAtHeightError::Decode { source, .. } => source.into(),
             BlockAtHeightError::Height { expected, actual } => Self::Height { expected, actual },
+        }
+    }
+}
+
+impl From<RawBlockParseError> for HeadError {
+    fn from(error: RawBlockParseError) -> Self {
+        match error {
+            RawBlockParseError::Block(error) => error.into(),
+            RawBlockParseError::Parse(error) => error.into(),
         }
     }
 }
@@ -168,37 +190,33 @@ pub async fn poll_canonical_head(
     let retained =
         canonical.checked_sub(1).map(|index| BlockId::new(known[index].height, known[index].hash));
 
-    let mut raw = Vec::new();
+    let mut blocks = Vec::new();
     let mut expected_parent = retained.map_or(previous_hash, |block| block.hash);
     let mut height = retained
         .map_or(Some(start), |block| block.height.checked_add(1))
         .ok_or(HeadError::Window)?;
-    while let Some(block) = source.block(height).await? {
+    while let Some(block) = source.parsed_block(height).await? {
         if height - start == MAX_BLOCK_REORG_HEIGHT {
             return Err(HeadError::Window);
         }
-        let parent: block::Hash = block
-            .bytes
-            .get(4..36)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(block::Hash)
-            .ok_or_else(|| HeadError::Decode("block header is truncated".to_owned()))?;
-        if parent != expected_parent {
+        if block.height != height {
+            return Err(HeadError::Height { expected: height, actual: block.height });
+        }
+        if block.previous_hash != expected_parent {
             return Err(HeadError::Parent { height });
         }
         expected_parent = block.hash;
-        raw.push(block);
+        blocks.push(block);
         height = height.checked_add(1).ok_or(HeadError::Window)?;
     }
 
-    let last = raw.last().map(|block| BlockId::new(block.height.0, block.hash)).or(retained);
+    let last = blocks.last().map(|block| BlockId::new(block.height, block.hash)).or(retained);
     if let Some(last) = last
         && source.block_hash(last.height).await? != Some(last.hash)
     {
         return Err(HeadError::Changed);
     }
 
-    let blocks = raw.iter().map(parse_block).collect::<Result<Vec<_>, _>>()?;
     Ok(CanonicalSuffix { retained, blocks })
 }
 
@@ -348,8 +366,8 @@ pub async fn recover_deep_reorg(
         .map(|block| block.height)
         .or_else(|| state.durable_tip().map(|tip| tip.height))
         .ok_or(HeadSyncError::NoCommonAncestor)?;
-    let genesis = source.block(0).await?.ok_or(HeadSyncError::NoCommonAncestor)?;
-    if current_record(index, state, current_head, 0)?.is_none_or(|old| old.hash != genesis.hash) {
+    let genesis_hash = source.block_hash(0).await?.ok_or(HeadSyncError::NoCommonAncestor)?;
+    if current_record(index, state, current_head, 0)?.is_none_or(|old| old.hash != genesis_hash) {
         return Err(HeadSyncError::NoCommonAncestor);
     }
 
@@ -357,9 +375,9 @@ pub async fn recover_deep_reorg(
     let mut different = old_visible_tip.checked_add(1).ok_or(IngestError::Overflow)?;
     while matching + 1 < different {
         let height = matching + (different - matching) / 2;
-        let canonical = source.block(height).await?;
+        let canonical = source.block_hash(height).await?;
         let old = current_record(index, state, current_head, height)?;
-        if canonical.zip(old).is_some_and(|(canonical, old)| canonical.hash == old.hash) {
+        if canonical.zip(old).is_some_and(|(canonical, old)| canonical == old.hash) {
             matching = height;
         } else {
             different = height;

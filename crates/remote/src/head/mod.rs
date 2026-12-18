@@ -1,8 +1,13 @@
 //! [`CanonicalBlockSource`] over the JSON-RPC interface of a remote zakura node.
 
-use crate::{FetchAtHeightError, ZakuraClient};
+use crate::{FetchAtHeightError, Method, ZakuraClient, methods::decode_hex_rpc};
 use zakura_chain::block;
-use ztreamer_chain::types::RawIndexBlock;
+use zakura_state::HashOrHeight;
+use ztreamer_blocking::BlockingTask;
+use ztreamer_chain::{
+    parser::parse_raw_block_at_height,
+    types::{ParsedCompactBlock, RawIndexBlock},
+};
 use ztreamer_index::index::BlockId;
 use ztreamer_sync::head::{CanonicalBlockSource, HeadError};
 
@@ -61,6 +66,26 @@ impl CanonicalBlockSource for RemoteHeadSource {
             Err(FetchAtHeightError::Rpc(error)) if error.is_block_not_found() => Ok(None),
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Fetches the best-chain block hex at `height` and runs SIMD hex decoding plus single-pass
+    /// compact parsing in one blocking task, keeping CPU work off the async worker thread.
+    async fn parsed_block(&mut self, height: u32) -> Result<Option<ParsedCompactBlock>, HeadError> {
+        let hex = match self.node.get_block_hex(HashOrHeight::Height(block::Height(height))).await {
+            Ok(hex) => hex,
+            Err(error) if error.is_block_not_found() => return Ok(None),
+            Err(error) => return Err(HeadError::Remote(error.into())),
+        };
+        let parsed = BlockingTask::spawn(move || {
+            let bytes = decode_hex_rpc(Method::GetBlock, &hex)
+                .map_err(|error| HeadError::Remote(error.into()))?;
+            parse_raw_block_at_height(&bytes, height)
+                .map(|parsed| parsed.block)
+                .map_err(HeadError::from)
+        })
+        .join()
+        .await??;
+        Ok(Some(parsed))
     }
 
     /// The best-chain hash at `height` from one `getblockhash` call, or `None` when the node has

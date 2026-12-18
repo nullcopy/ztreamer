@@ -7,7 +7,9 @@ use zakura_chain::{
     transaction::{UnminedTx, UnminedTxId},
 };
 use zakura_node_services::block_memory::BlockHandle;
-use zakura_state::{ChainTipChange, HashOrHeight as BlockId};
+#[cfg(any(test, feature = "test-utils"))]
+use zakura_state::ChainTipChange;
+use zakura_state::HashOrHeight as BlockId;
 use ztreamer_index::index::range_meta::NodeId;
 use ztreamer_service::NodeVersion;
 
@@ -95,6 +97,22 @@ impl NodeClient {
 
         match response {
             zakura_state::ReadResponse::Block(block) => Ok(block),
+            response => Err(NodeError::UnexpectedState(format!("{response:?}"))),
+        }
+    }
+
+    /// Returns the hash of the best-chain block at `height`, without reading its body.
+    pub async fn block_hash(&self, height: BlockHeight) -> Result<Option<BlockHash>, NodeError> {
+        let response = self
+            .services
+            .read_state
+            .clone()
+            .oneshot(zakura_state::ReadRequest::BestChainBlockHash(height))
+            .await
+            .map_err(NodeError::State)?;
+
+        match response {
+            zakura_state::ReadResponse::BlockHash(hash) => Ok(hash),
             response => Err(NodeError::UnexpectedState(format!("{response:?}"))),
         }
     }

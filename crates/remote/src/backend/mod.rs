@@ -132,8 +132,8 @@ impl RemoteBackend {
     /// the node has no such block in its best chain. The caller checks that the block is the
     /// one it asked for.
     async fn fetch_block(&self, block: HashOrHeight) -> Result<Option<Block>, BackendError> {
-        match self.node.get_block_raw(block).await {
-            Ok(raw) => Block::from_node_bytes(raw.0).await.map(Some),
+        match self.node.get_block_hex(block).await {
+            Ok(hex) => Block::from_node_hex(hex).await.map(Some),
             Err(error) if error.is_block_not_found() => Ok(None),
             Err(error) => Err(NodeCallError(error).into()),
         }
@@ -145,7 +145,7 @@ impl RemoteBackend {
         &self,
         id: transaction::Hash,
     ) -> Result<Option<FetchedTransaction>, BackendError> {
-        match self.node.get_raw_transaction(id).await {
+        match self.node.get_raw_transaction_meta(id).await {
             Ok(response) => FetchedTransaction::from_response(id, response).map(Some),
             Err(error) if error.is_transaction_not_found() => Ok(None),
             Err(error) => Err(NodeCallError(error).into()),

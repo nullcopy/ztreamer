@@ -4,7 +4,7 @@ use std::io;
 
 use zakura_chain::{
     block::{self, Block, BlockRef},
-    serialization::{SerializationError, ZcashDeserialize as _, ZcashSerialize as _},
+    serialization::{SerializationError, ZcashSerialize as _},
     transaction,
 };
 
@@ -68,11 +68,18 @@ impl RawIndexBlock {
     /// The height comes from the coinbase input, the hash from the header and the transaction
     /// ids from the transactions. `bytes` stays as it is. The compact parser examines it again
     /// and refuses trailing bytes.
+    ///
+    /// # Validation scope
+    ///
+    /// This constructor validates block size (`block::MAX_BLOCK_BYTES`), header version, Equihash
+    /// solution length, coinbase deserialization and height, and transaction framing/structure
+    /// (version groups, recognized consensus branch IDs, shielded value balances, Orchard/Ironwood
+    /// flags and canonical proof lengths, plus full Zakura deserialization for coinbase and v7
+    /// transactions). It is designed for trusted node sources and does **not** perform full
+    /// consensus verification (such as elliptic-curve point decompression on non-coinbase v1–v6
+    /// transactions, Groth16/Halo2 proof verification, or script execution).
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, RawBlockError> {
-        let block = Block::zcash_deserialize(bytes.as_slice())?;
-        let height = block.coinbase_height().ok_or(RawBlockError::CoinbaseHeight)?;
-        let txids = block.transactions.iter().map(|transaction| transaction.hash()).collect();
-        Ok(Self { height, hash: block.hash(), bytes, txids })
+        crate::parser::parse_raw_index_block(bytes)
     }
 }
 

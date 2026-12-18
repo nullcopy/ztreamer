@@ -5,17 +5,19 @@ use crate::{
     epk_shift::shifted_ephemeral_key,
     types::{CompactSaplingOutput, CompactShieldedAction},
 };
+use zakura_chain::{amount, orchard, parameters::NetworkUpgrade, sapling};
 
 use super::{
     COMPACT_CIPHERTEXT_BYTES, GROTH16_JOINSPLIT_BYTES, MAX_TRANSACTION_BYTES, MAX_VECTOR_ITEMS,
-    TransactionParseError,
+    ORCHARD_ACTION_BYTES, ORCHARD_PROOF_BASE_BYTES, ORCHARD_PROOF_PER_ACTION_BYTES,
+    SAPLING_OUTPUT_PREFIX_BYTES, SAPLING_SPEND_PREFIX_BYTES, SAPLING_V4_OUTPUT_BYTES,
+    SAPLING_V4_SPEND_BYTES, TransactionParseError,
 };
 
-const SAPLING_V4_SPEND_BYTES: usize = 384;
-const SAPLING_SPEND_PREFIX_BYTES: usize = 96;
-const SAPLING_OUTPUT_PREFIX_BYTES: usize = 756;
-const SAPLING_V4_OUTPUT_BYTES: usize = 948;
-const ORCHARD_ACTION_BYTES: usize = 820;
+const ORCHARD_ALLOWED_FLAGS: u8 =
+    orchard::Flags::ENABLE_SPENDS.bits() | orchard::Flags::ENABLE_OUTPUTS.bits();
+const IRONWOOD_ALLOWED_FLAGS: u8 =
+    ORCHARD_ALLOWED_FLAGS | orchard::Flags::ENABLE_CROSS_ADDRESS.bits();
 
 /// Bounds-checked little-endian slice reader with an optional base offset for nested payloads.
 pub(crate) struct Reader<'a> {
@@ -128,6 +130,29 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// Reads and validates a 4-byte little-endian consensus branch ID against `min_upgrade`,
+    /// returning the raw wire bytes for ZIP-244 personalization.
+    pub(crate) fn consensus_branch_id(
+        &mut self,
+        min_upgrade: NetworkUpgrade,
+    ) -> Result<[u8; 4], TransactionParseError> {
+        let offset = self.offset();
+        let raw: [u8; 4] = self.array()?;
+        let upgrade = NetworkUpgrade::try_from(u32::from_le_bytes(raw)).map_err(|_| {
+            TransactionParseError::InvalidStructure {
+                offset,
+                reason: "unrecognized consensus branch ID",
+            }
+        })?;
+        if upgrade < min_upgrade {
+            return Err(TransactionParseError::InvalidStructure {
+                offset,
+                reason: "consensus branch ID predates transaction version",
+            });
+        }
+        Ok(raw)
+    }
+
     pub(crate) fn transparent_bundle(&mut self) -> Result<(), TransactionParseError> {
         let inputs = self.count()?;
         for _ in 0..inputs {
@@ -156,7 +181,11 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn sapling_v4(
         &mut self,
+        value_balance: i64,
+        balance_offset: usize,
     ) -> Result<(Vec<Digest>, Vec<CompactSaplingOutput>), TransactionParseError> {
+        validate_value_balance(value_balance, balance_offset)?;
+
         let spend_count = self.count()?;
         self.ensure_items(spend_count, SAPLING_V4_SPEND_BYTES)?;
         let mut spends = Vec::with_capacity(spend_count);
@@ -176,6 +205,11 @@ impl<'a> Reader<'a> {
         self.joinsplits(GROTH16_JOINSPLIT_BYTES)?;
         if spend_count > 0 || output_count > 0 {
             self.skip(64)?;
+        } else if value_balance != 0 {
+            return Err(TransactionParseError::InvalidStructure {
+                offset: balance_offset,
+                reason: "v4 transaction with no Sapling spends or outputs must have zero value balance",
+            });
         }
         Ok((spends, outputs))
     }
@@ -186,7 +220,9 @@ impl<'a> Reader<'a> {
         let (spends, outputs) = self.sapling_prefixes()?;
 
         if !spends.is_empty() || !outputs.is_empty() {
-            self.skip(8)?;
+            let balance_offset = self.offset();
+            let value_balance = self.i64()?;
+            validate_value_balance(value_balance, balance_offset)?;
             if !spends.is_empty() {
                 self.skip(32)?;
             }
@@ -219,12 +255,23 @@ impl<'a> Reader<'a> {
         Ok((spends, outputs))
     }
 
-    pub(crate) fn actions(&mut self) -> Result<Vec<CompactShieldedAction>, TransactionParseError> {
+    pub(crate) fn actions(
+        &mut self,
+        allow_cross_address: bool,
+    ) -> Result<Vec<CompactShieldedAction>, TransactionParseError> {
         let actions = self.action_prefixes()?;
 
         if !actions.is_empty() {
-            self.skip(1 + 8 + 32)?;
+            let flags_offset = self.offset();
+            let flags = self.array::<1>()?[0];
+            validate_orchard_flags(flags, allow_cross_address, flags_offset)?;
+            let balance_offset = self.offset();
+            let value_balance = self.i64()?;
+            validate_value_balance(value_balance, balance_offset)?;
+            self.skip(32)?;
+            let proof_offset = self.offset();
             let proof = self.compact_size(MAX_TRANSACTION_BYTES)?;
+            validate_orchard_proof_len(actions.len(), proof, proof_offset)?;
             self.skip(proof)?;
             self.skip_items(actions.len(), 64)?;
             self.skip(64)?;
@@ -242,7 +289,9 @@ impl<'a> Reader<'a> {
             self.skip(32)?;
             let nullifier = self.array()?;
             self.skip(32)?;
+            let cmx_offset = self.offset();
             let commitment = self.array()?;
+            validate_orchard_cmx(&commitment, cmx_offset)?;
             let ephemeral_key = self.array()?;
             let ciphertext = self.array()?;
             self.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80)?;
@@ -265,7 +314,11 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn skip_items(&mut self, count: usize, size: usize) -> Result<(), TransactionParseError> {
+    pub(crate) fn skip_items(
+        &mut self,
+        count: usize,
+        size: usize,
+    ) -> Result<(), TransactionParseError> {
         let bytes = count
             .checked_mul(size)
             .ok_or(TransactionParseError::LengthLimit { offset: self.offset() })?;
@@ -277,7 +330,9 @@ impl<'a> Reader<'a> {
         includes_proof: bool,
     ) -> Result<CompactSaplingOutput, TransactionParseError> {
         self.skip(32)?;
+        let cmu_offset = self.offset();
         let cmu = self.array()?;
+        validate_sapling_cmu(&cmu, cmu_offset)?;
         let ephemeral_key = self.array()?;
         let ciphertext = self.array()?;
         self.skip(580 - COMPACT_CIPHERTEXT_BYTES + 80)?;
@@ -285,5 +340,83 @@ impl<'a> Reader<'a> {
             self.skip(SAPLING_V4_OUTPUT_BYTES - SAPLING_OUTPUT_PREFIX_BYTES)?;
         }
         Ok(CompactSaplingOutput { cmu, ephemeral_key, ciphertext })
+    }
+}
+
+/// Validates that a Sapling note commitment (`cmu`) is a canonical field encoding accepted by
+/// the note commitment tree.
+fn validate_sapling_cmu(bytes: &[u8; 32], offset: usize) -> Result<(), TransactionParseError> {
+    if bool::from(sapling::tree::NoteCommitmentUpdate::from_bytes(bytes).is_none()) {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "non-canonical sapling note commitment",
+        });
+    }
+    Ok(())
+}
+
+/// Validates that an Orchard or Ironwood note commitment (`cmx`) is a canonical Pallas base-field
+/// encoding accepted by the note commitment tree.
+fn validate_orchard_cmx(bytes: &[u8; 32], offset: usize) -> Result<(), TransactionParseError> {
+    if orchard::tree::Node::try_from(*bytes).is_err() {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "non-canonical orchard note commitment",
+        });
+    }
+    Ok(())
+}
+
+/// Returns the canonical Halo2 proof length in bytes for `action_count` Orchard/Ironwood actions.
+pub(crate) const fn expected_orchard_proof_size(action_count: usize) -> Option<usize> {
+    match action_count.checked_mul(ORCHARD_PROOF_PER_ACTION_BYTES) {
+        Some(per_action) => per_action.checked_add(ORCHARD_PROOF_BASE_BYTES),
+        None => None,
+    }
+}
+
+/// Validates that a signed Zcash value balance lies within `[-MAX_MONEY, MAX_MONEY]`.
+pub(crate) const fn validate_value_balance(
+    value: i64,
+    offset: usize,
+) -> Result<(), TransactionParseError> {
+    if value < -amount::MAX_MONEY || value > amount::MAX_MONEY {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "value balance out of range",
+        });
+    }
+    Ok(())
+}
+
+/// Validates Orchard (or Ironwood when `allow_cross_address` is `true`) bundle flags.
+pub(crate) const fn validate_orchard_flags(
+    flags: u8,
+    allow_cross_address: bool,
+    offset: usize,
+) -> Result<(), TransactionParseError> {
+    let allowed = if allow_cross_address { IRONWOOD_ALLOWED_FLAGS } else { ORCHARD_ALLOWED_FLAGS };
+    if flags & !allowed != 0 {
+        return Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "invalid reserved orchard flags",
+        });
+    }
+    Ok(())
+}
+
+/// Validates that an Orchard or Ironwood Halo2 proof length matches the canonical size for
+/// `action_count` actions.
+pub(crate) const fn validate_orchard_proof_len(
+    action_count: usize,
+    proof_len: usize,
+    offset: usize,
+) -> Result<(), TransactionParseError> {
+    match expected_orchard_proof_size(action_count) {
+        Some(expected) if proof_len == expected => Ok(()),
+        _ => Err(TransactionParseError::InvalidStructure {
+            offset,
+            reason: "non-canonical shielded proof size",
+        }),
     }
 }

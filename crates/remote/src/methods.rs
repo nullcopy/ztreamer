@@ -1,13 +1,18 @@
 //! Typed calls for the zakura methods that `ztreamerd` uses with a remote node.
 //!
-//! The request and response types come from `zakura_rpc::client`. Thus this client and the node
-//! use the same code to encode and decode each value. `zakura_rpc` does not export the answer of
-//! `getstandardfee`, so this module decodes it with a copy of its fields.
+//! Most request and response types come from `zakura_rpc::client`, so this client and the node
+//! use the same code to encode and decode them. `zakura_rpc` does not export the answer of
+//! `getstandardfee`, so this module decodes it with a copy of its fields, and
+//! [`crate::RemoteBackend`] uses a streaming metadata decoder for `getrawtransaction` that keeps
+//! only `hex`, `height`, and `blockhash`.
 
 use std::{fmt, time::Duration};
 
 use http::Uri;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{self, DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visitor},
+};
 use zakura_rpc::{
     client::{
         GetAddressBalanceRequest, GetAddressBalanceResponse, GetAddressTxIdsRequest,
@@ -177,17 +182,37 @@ impl ZakuraClient {
     }
 
     /// `getblock` with verbosity 0: the serialized block.
+    ///
+    /// Decodes the hex payload on the blocking thread pool with SIMD [`const_hex::decode`].
     pub async fn get_block_raw(&self, block: HashOrHeight) -> Result<HexData, RpcError> {
+        let hex = self.get_block_hex(block).await?;
+        let bytes = BlockingTask::spawn(move || decode_hex_rpc(Method::GetBlock, &hex))
+            .join()
+            .await
+            .map_err(|error| RpcError::Transport {
+                method: Method::GetBlock.name().to_owned(),
+                source: Box::new(error),
+            })??;
+        Ok(HexData(bytes))
+    }
+
+    /// `getblock` with verbosity 0, returning the raw hex string without decoding it on the
+    /// Tokio async worker thread.
+    pub(crate) async fn get_block_hex(&self, block: HashOrHeight) -> Result<String, RpcError> {
         self.call(Method::GetBlock, (block.to_string(), 0)).await
     }
 
     /// The best-chain block at `height` from one `getblock` call with verbosity 0. It decodes
-    /// the block on the blocking thread pool, with [`RawIndexBlock::from_bytes_at_height`].
+    /// the hex payload and block on the blocking thread pool, with
+    /// [`RawIndexBlock::from_bytes_at_height`].
     pub async fn block_at_height(&self, height: u32) -> Result<RawIndexBlock, FetchAtHeightError> {
-        let bytes = self.get_block_raw(HashOrHeight::Height(block::Height(height))).await?.0;
-        Ok(BlockingTask::spawn(move || RawIndexBlock::from_bytes_at_height(bytes, height))
-            .join()
-            .await??)
+        let hex = self.get_block_hex(HashOrHeight::Height(block::Height(height))).await?;
+        BlockingTask::spawn(move || {
+            let bytes = decode_hex_rpc(Method::GetBlock, &hex)?;
+            Ok(RawIndexBlock::from_bytes_at_height(bytes, height)?)
+        })
+        .join()
+        .await?
     }
 
     /// `z_gettreestate`: the note commitment tree states after `block`.
@@ -228,6 +253,15 @@ impl ZakuraClient {
         self.call(Method::GetRawTransaction, (txid.to_string(), 1)).await
     }
 
+    /// `getrawtransaction` with verbose 1, extracting only `hex`, `height`, and `blockhash` so
+    /// unused verbose fields are skipped and hex decoding stays off the async worker thread.
+    pub(crate) async fn get_raw_transaction_meta(
+        &self,
+        txid: transaction::Hash,
+    ) -> Result<RawTransactionMeta, RpcError> {
+        self.call(Method::GetRawTransaction, (txid.to_string(), 1)).await
+    }
+
     /// `sendrawtransaction`: sends a serialized transaction to the mempool of the node.
     ///
     /// This call retries only when the request did not reach the node
@@ -237,7 +271,7 @@ impl ZakuraClient {
         &self,
         transaction: &[u8],
     ) -> Result<SendRawTransactionResponse, RpcError> {
-        let params = (HexData(transaction.to_vec()),);
+        let params = (const_hex::encode(transaction),);
         self.rpc.call_with(Method::SendRawTransaction.name(), params, Retries::Unsent).await
     }
 
@@ -276,6 +310,121 @@ impl ZakuraClient {
     }
 }
 
+/// Minimal `getrawtransaction` response for [`crate::RemoteBackend`], streaming past unused
+/// verbose fields without buffering a DOM and deferring SIMD hex decoding off the async worker
+/// thread.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum RawTransactionMeta {
+    /// Verbosity 0 raw hex string (unexpected for a verbosity 1 request).
+    Raw,
+    /// Verbosity 1 object with only the fields needed by `RemoteBackend`.
+    Object { hex: String, height: Option<i32>, block_hash: Option<block::Hash> },
+}
+
+impl<'de> Deserialize<'de> for RawTransactionMeta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        enum MetaField {
+            Hex,
+            Height,
+            BlockHash,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for MetaField {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct FieldVisitor;
+
+                impl Visitor<'_> for FieldVisitor {
+                    type Value = MetaField;
+
+                    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        formatter.write_str("a transaction object field name")
+                    }
+
+                    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                        Ok(match value {
+                            "hex" => MetaField::Hex,
+                            "height" => MetaField::Height,
+                            "blockhash" => MetaField::BlockHash,
+                            _ => MetaField::Ignore,
+                        })
+                    }
+                }
+
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct OptHexBlockHash;
+
+        impl<'de> DeserializeSeed<'de> for OptHexBlockHash {
+            type Value = Option<block::Hash>;
+
+            fn deserialize<D: Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                zakura_rpc::methods::opthex::deserialize(deserializer)
+            }
+        }
+
+        struct MetaVisitor;
+
+        impl<'de> Visitor<'de> for MetaVisitor {
+            type Value = RawTransactionMeta;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a raw transaction hex string or verbose transaction object")
+            }
+
+            fn visit_str<E: de::Error>(self, _value: &str) -> Result<Self::Value, E> {
+                Ok(RawTransactionMeta::Raw)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut hex: Option<String> = None;
+                let mut height: Option<Option<i32>> = None;
+                let mut block_hash: Option<Option<block::Hash>> = None;
+
+                while let Some(field) = map.next_key::<MetaField>()? {
+                    match field {
+                        MetaField::Hex => {
+                            if hex.is_some() {
+                                return Err(de::Error::duplicate_field("hex"));
+                            }
+                            hex = Some(map.next_value()?);
+                        }
+                        MetaField::Height => {
+                            if height.is_some() {
+                                return Err(de::Error::duplicate_field("height"));
+                            }
+                            height = Some(map.next_value()?);
+                        }
+                        MetaField::BlockHash => {
+                            if block_hash.is_some() {
+                                return Err(de::Error::duplicate_field("blockhash"));
+                            }
+                            block_hash = Some(map.next_value_seed(OptHexBlockHash)?);
+                        }
+                        MetaField::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                let hex = hex.ok_or_else(|| de::Error::missing_field("hex"))?;
+                Ok(RawTransactionMeta::Object {
+                    hex,
+                    height: height.flatten(),
+                    block_hash: block_hash.flatten(),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(MetaVisitor)
+    }
+}
+
 /// The answer of `getstandardfee`, with the fields of the `GetStandardFeeResponse` of
 /// `zakura_rpc`, which that crate does not export.
 #[derive(Debug, Deserialize)]
@@ -284,6 +433,21 @@ struct GetStandardFeeResponse {
     standard_fee: u64,
     /// The version of the fee estimator.
     version: u32,
+}
+
+/// Decodes a hex string using SIMD [`const_hex::decode`], rejecting `0x`/`0X` prefixes for
+/// parity with `hex::decode`.
+pub(crate) fn decode_hex(hex: &str) -> Result<Vec<u8>, const_hex::FromHexError> {
+    let bytes = hex.as_bytes();
+    if bytes.starts_with(b"0x") || bytes.starts_with(b"0X") {
+        return Err(const_hex::FromHexError::InvalidHexCharacter { c: bytes[1] as char, index: 1 });
+    }
+    const_hex::decode(bytes)
+}
+
+/// Decodes a hex RPC payload with [`decode_hex`], mapping failures to [`RpcError::Decode`].
+pub(crate) fn decode_hex_rpc(method: Method, hex: &str) -> Result<Vec<u8>, RpcError> {
+    decode_hex(hex).map_err(|error| RpcError::decode_custom(method.name(), error))
 }
 
 #[cfg(test)]
@@ -317,5 +481,88 @@ mod tests {
             .with_method_timeout("getblock", Duration::from_secs(5));
         let rpc = RpcClient::new(config).unwrap();
         assert_eq!(rpc.timeout_for("getblock"), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn decode_hex_matches_hex_crate_and_rejects_prefixes() {
+        for payload in
+            [Vec::new(), vec![0x00, 0xab, 0xcd, 0xef], (0u8..=255).cycle().take(4096).collect()]
+        {
+            let lower = hex::encode(&payload);
+            let upper = lower.to_uppercase();
+            assert_eq!(decode_hex(&lower).unwrap(), payload);
+            assert_eq!(decode_hex(&upper).unwrap(), payload);
+        }
+
+        for invalid in ["0x1234", "0X1234", "abc", "zzzz"] {
+            assert!(hex::decode(invalid).is_err(), "{invalid:?}");
+            assert!(decode_hex(invalid).is_err(), "{invalid:?}");
+            assert!(matches!(
+                decode_hex_rpc(Method::GetBlock, invalid),
+                Err(RpcError::Decode { ref method, .. }) if method == "getblock"
+            ));
+        }
+    }
+
+    #[test]
+    fn raw_transaction_meta_streams_real_verbose_fixture_and_edge_cases() {
+        let fixture = include_str!("../tests/vectors/getrawtransaction_verbose.json");
+        let parsed: RawTransactionMeta = serde_json::from_str(fixture).unwrap();
+        let expected_hash: block::Hash =
+            "00000000007bacdb373ca240dc6f044f0a816a407bc1924f82a2d84ebfa6103f".parse().unwrap();
+        match parsed {
+            RawTransactionMeta::Object { hex, height, block_hash } => {
+                assert!(!hex.is_empty());
+                assert_eq!(height, Some(2_222_000));
+                assert_eq!(block_hash, Some(expected_hash));
+            }
+            RawTransactionMeta::Raw => panic!("expected verbose object"),
+        }
+
+        // Mempool object: no height, no blockhash.
+        let mempool: RawTransactionMeta =
+            serde_json::from_str(r#"{"hex":"deadbeef","confirmations":0}"#).unwrap();
+        assert_eq!(
+            mempool,
+            RawTransactionMeta::Object { hex: "deadbeef".into(), height: None, block_hash: None }
+        );
+
+        // Explicit null optional fields.
+        let nulls: RawTransactionMeta =
+            serde_json::from_str(r#"{"hex":"00","height":null,"blockhash":null}"#).unwrap();
+        assert_eq!(
+            nulls,
+            RawTransactionMeta::Object { hex: "00".into(), height: None, block_hash: None }
+        );
+
+        // Side-chain object: negative height with a display-order blockhash.
+        let sidechain: RawTransactionMeta = serde_json::from_str(&format!(
+            r#"{{"hex":"00","height":-1,"blockhash":"{expected_hash}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            sidechain,
+            RawTransactionMeta::Object {
+                hex: "00".into(),
+                height: Some(-1),
+                block_hash: Some(expected_hash),
+            }
+        );
+
+        // Raw hex string (verbosity 0).
+        let raw: RawTransactionMeta = serde_json::from_str(r#""deadbeef""#).unwrap();
+        assert_eq!(raw, RawTransactionMeta::Raw);
+
+        // Reject malformed blockhash, wrong types, duplicate fields, and missing hex.
+        for bad in [
+            r#"{"hex":"00","blockhash":"nothex"}"#,
+            r#"{"hex":"00","blockhash":"0000"}"#,
+            r#"{"hex":"00","blockhash":[0,0,0,0]}"#,
+            r#"{"hex":"00","blockhash":null,"blockhash":null}"#,
+            r#"{"height":1}"#,
+            r#"123"#,
+        ] {
+            assert!(serde_json::from_str::<RawTransactionMeta>(bad).is_err(), "{bad}");
+        }
     }
 }

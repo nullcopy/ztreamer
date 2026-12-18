@@ -236,6 +236,12 @@ impl RpcError {
     pub(crate) fn from_object(method: &str, object: RpcErrorObject) -> Self {
         Self::Rpc { method: method.to_owned(), code: object.code, message: object.message }
     }
+
+    /// Builds a [`Self::Decode`] error with a custom message, for payloads decoded after
+    /// JSON-RPC response parsing (such as hex strings decoded on a blocking thread).
+    pub fn decode_custom(method: impl Into<String>, message: impl fmt::Display) -> Self {
+        Self::Decode { method: method.into(), source: serde::de::Error::custom(message) }
+    }
 }
 
 #[cfg(test)]

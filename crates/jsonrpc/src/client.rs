@@ -16,7 +16,7 @@ use http::{
 };
 use http_body_util::{BodyExt as _, Full};
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde_json::value::RawValue;
 use tracing::{Instrument, Span, field::Empty};
 
 use crate::{Auth, HttpsClient, RpcError, envelope};
@@ -223,29 +223,17 @@ impl RpcClient {
         P: Serialize,
         R: DeserializeOwned,
     {
-        let params = match serde_json::to_value(params) {
-            // `()` serializes as null; zcash clients send an empty positional list instead.
-            Ok(Value::Null) => Value::Array(Vec::new()),
-            Ok(params) => params,
-            Err(error) => {
-                return Err(RpcError::Protocol {
-                    method: method.to_owned(),
-                    detail: format!("cannot serialize params: {error}"),
-                });
-            }
-        };
-        let value = self.call_value(method, params, retries).await?;
-        serde_json::from_value(value)
-            .map_err(|source| RpcError::Decode { method: method.to_owned(), source })
+        let params = envelope::encode_params(method, &params)?;
+        self.call_encoded(method, params.as_deref(), retries).await
     }
 
-    /// Calls `method` and returns the raw `result` value, in an `rpc.call` span.
-    async fn call_value(
+    /// Calls `method` with pre-encoded `params` and decodes the result in an `rpc.call` span.
+    async fn call_encoded<R: DeserializeOwned>(
         &self,
         method: &str,
-        params: Value,
+        params: Option<&RawValue>,
         retries: Retries,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<R, RpcError> {
         let uri = &self.inner.uri;
         let span = tracing::debug_span!(
             "rpc.call",
@@ -269,12 +257,12 @@ impl RpcClient {
     }
 
     /// Sends `method` until it succeeds, or until `retries` and the retry policy stop it.
-    async fn attempts(
+    async fn attempts<R: DeserializeOwned>(
         &self,
         method: &str,
-        params: Value,
+        params: Option<&RawValue>,
         retries: Retries,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<R, RpcError> {
         let timeout = self.timeout_for(method);
         let max_retries = self.inner.retry.max_retries;
 
@@ -283,13 +271,14 @@ impl RpcClient {
         loop {
             let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
             Span::current().record("rpc.jsonrpc.request_id", id);
-            let body = serde_json::to_vec(&envelope::Request::new(id, method, params.clone()))
-                .map_err(|error| RpcError::Protocol {
+            let body = serde_json::to_vec(&envelope::Request::new(id, method, params)).map_err(
+                |error| RpcError::Protocol {
                     method: method.to_owned(),
                     detail: format!("cannot serialize request: {error}"),
-                })?;
+                },
+            )?;
 
-            let error = match self.once(method, id, Bytes::from(body), timeout).await {
+            let error = match self.once::<R>(method, id, Bytes::from(body), timeout).await {
                 Ok(value) => return Ok(value),
                 Err(error) => error,
             };
@@ -349,13 +338,13 @@ impl RpcClient {
         true
     }
 
-    async fn once(
+    async fn once<R: DeserializeOwned>(
         &self,
         method: &str,
         id: u64,
         body: Bytes,
         timeout: Duration,
-    ) -> Result<Value, RpcError> {
+    ) -> Result<R, RpcError> {
         let mut request = http::Request::post(self.inner.uri.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(Full::new(body))
@@ -396,7 +385,7 @@ impl RpcClient {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
                 Err(RpcError::Unauthorized { method: method.to_owned(), status })
             }
-            status if status.is_success() => envelope::parse_result(method, id, &body),
+            status if status.is_success() => envelope::parse_response(method, id, &body),
             status => {
                 Err(RpcError::Http { method: method.to_owned(), status, body: preview(&body) })
             }
@@ -429,6 +418,7 @@ fn preview(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
     use ztreamer_chain::test_utils::{capture_spans, closed_spans};
 
     use super::*;
