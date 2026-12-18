@@ -255,7 +255,7 @@ async fn streams_cross_range_descending_and_fetches_transparent_data() {
     assert_eq!(info.sapling_activation_height, 419_200);
     assert_eq!(info.consensus_branch_id, "37a5165b");
     assert_eq!(info.block_height, 3_464_754);
-    assert_eq!(info.lightwallet_protocol_version, "v0.7.0-pq.1");
+    assert_eq!(info.lightwallet_protocol_version, "v0.7.0");
     assert!(!info.pq_compact_support);
     assert!(!info.zcashd_build.is_empty());
     assert!(!info.zcashd_subversion.is_empty());
@@ -803,7 +803,7 @@ async fn pq_transparent_pool_type_is_unimplemented_on_range_and_mempool_and_stri
 {
     let ctx = EphemeralService::sealed_through(10).await;
     assert!(!ctx.service.lightd_info().pq_compact_support);
-    assert_eq!(ctx.service.lightd_info().lightwallet_protocol_version, "v0.7.0-pq.1");
+    assert_eq!(ctx.service.lightd_info().lightwallet_protocol_version, "v0.7.0");
 
     // GetBlockRange rejects PQ_TRANSPARENT with Unimplemented, and invalid/unknown values with
     // InvalidArgument (even when combined with PQ_TRANSPARENT).

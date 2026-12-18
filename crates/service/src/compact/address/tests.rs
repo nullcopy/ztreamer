@@ -518,7 +518,7 @@ async fn pq_utxos_balance_and_transactions_work_end_to_end() {
     let info = service.lightd_info();
     assert!(info.pq_transparent_support);
     assert!(!info.pq_compact_support);
-    assert_eq!(info.lightwallet_protocol_version, "v0.7.0-pq.1");
+    assert_eq!(info.lightwallet_protocol_version, "v0.7.0");
 
     // Unary UTXO RPC with mixed legacy and PQ addresses.
     let arg = proto::GetAddressUtxosArg {

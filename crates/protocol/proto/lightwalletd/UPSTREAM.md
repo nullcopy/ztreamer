@@ -11,6 +11,11 @@ normalized for the repository hygiene gate:
   - `walletrpc/service.proto`
 - Verified on: 2026-12-09
 
+The server reports the wire version `v0.7.0`. The message, field, enum and RPC
+definitions match `zcash/lightwallet-protocol` at `f32801f231d57228546f4b237b5fdb10cbb7854b`
+(`v0.7.0`), apart from the local extension below. The two upstream revisions
+differ in comments and whitespace.
+
 Local deviations:
 
 - `compact_formats.proto`: `CompactOrchardAction` has one ztreamer field,

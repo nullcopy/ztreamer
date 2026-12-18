@@ -242,7 +242,7 @@ impl CompactService {
             zcashd_subversion: self.node_version.subversion.clone(),
             upgrade_name: next_upgrade.map_or_else(String::new, |(_, upgrade)| upgrade.to_string()),
             upgrade_height: next_upgrade.map_or(0, |(height, _)| u64::from(height.0)),
-            lightwallet_protocol_version: "v0.7.0-pq.1".to_owned(),
+            lightwallet_protocol_version: "v0.7.0".to_owned(),
             pq_transparent_support: self.backend.supports_pq_transparent(),
             pq_compact_support: self.pq_compact_support,
             ..Default::default()

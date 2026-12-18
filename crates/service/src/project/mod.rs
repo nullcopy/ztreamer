@@ -126,7 +126,7 @@ impl PoolSelection {
     }
 
     /// Strips `TRANSPARENT` and `PQ_TRANSPARENT`, then defaults to every shielded pool if none
-    /// remain, per `GetBlockRangeNullifiers` in `lightwallet-protocol` `v0.7.0-pq.1`.
+    /// remain, per `GetBlockRangeNullifiers` in `lightwallet-protocol` `v0.7.0`.
     pub(crate) fn from_nullifiers_request(pool_types: &[i32]) -> Result<Self, Status> {
         let mut selection = Self::NONE;
         let mut any_shielded = false;
