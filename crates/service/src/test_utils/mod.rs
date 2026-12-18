@@ -32,8 +32,10 @@ use ztreamer_backend::{
 };
 use ztreamer_chain::codec::CompactBlockRecord;
 use ztreamer_index::index::{Index, IndexState};
-use ztreamer_protocol::proto::{self, compact_tx_streamer_client::CompactTxStreamerClient};
-use ztreamer_protocol::wire::compact_tx_streamer_server::CompactTxStreamerServer;
+use ztreamer_protocol::{
+    EncodedRangeServer,
+    proto::{self, compact_tx_streamer_client::CompactTxStreamerClient},
+};
 use ztreamer_sync::head::HeadFollower;
 
 /// A gRPC client for the CompactTxStreamer service.
@@ -368,7 +370,7 @@ impl LocalServer {
         let (shutdown, stopped) = oneshot::channel();
         let task = tokio::spawn(async move {
             Server::builder()
-                .add_service(CompactTxStreamerServer::new(service))
+                .add_service(EncodedRangeServer::new(service))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     let _ = stopped.await;
                 })

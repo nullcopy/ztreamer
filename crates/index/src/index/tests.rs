@@ -1004,6 +1004,35 @@ fn reads_sealed_and_mutable_ranges_in_both_directions() {
         })
         .unwrap();
     assert_eq!(latest, descending);
+
+    // `read_raw_blocks` matches `read_blocks::<EncodedBlockRecord>` across sealed/mutable
+    // boundaries, descending order, and early stop.
+    for (start, end) in [(0, 2), (998, 1_002), (1_002, 998), (1_000, 1_002)] {
+        let snap = index.latest().unwrap();
+        let mut expected = Vec::new();
+        snap.read_blocks::<ztreamer_chain::codec::EncodedBlockRecord>(start, end, |rec| {
+            expected.push((rec.height, rec.hash, rec.previous_hash, rec.block.to_bytes().to_vec()));
+            true
+        })
+        .unwrap();
+        let mut actual = Vec::new();
+        snap.read_raw_blocks(start, end, |raw| {
+            actual.push((raw.height, raw.hash, raw.previous_hash, raw.payload.to_vec()));
+            true
+        })
+        .unwrap();
+        assert_eq!(actual, expected, "range {start}..={end}");
+    }
+    let mut stopped = Vec::new();
+    index
+        .latest()
+        .unwrap()
+        .read_raw_blocks(998, 1_002, |raw| {
+            stopped.push(raw.height);
+            raw.height < 1_000
+        })
+        .unwrap();
+    assert_eq!(stopped, [998, 999, 1_000]);
 }
 
 #[test]

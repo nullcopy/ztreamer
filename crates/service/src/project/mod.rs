@@ -156,34 +156,65 @@ impl PoolSelection {
         block: &EncodedCompactBlock,
         nullifiers: bool,
     ) -> Result<EncodedCompactBlock, Status> {
-        let projected = self
-            .project_block_fields(&block.to_bytes(), nullifiers)
-            .map_err(|error| Status::from(IndexError::from(error)))?;
+        let mut projected = Vec::new();
+        let mut transaction = Vec::new();
+        let mut action = Vec::new();
+        self.project_raw_block_into(
+            &block.to_bytes(),
+            nullifiers,
+            &mut projected,
+            &mut transaction,
+            &mut action,
+        )?;
         Ok(EncodedCompactBlock::from_encoded(projected.into()))
     }
 
-    fn project_block_fields(self, block: &[u8], nullifiers: bool) -> Result<Vec<u8>, CodecError> {
-        let mut projected = Vec::new();
-        let mut transaction = Vec::new();
+    /// Projects a raw protobuf `CompactBlock` payload into `out`, reusing `transaction` and
+    /// `action` scratch buffers across blocks.
+    pub(crate) fn project_raw_block_into(
+        self,
+        block: &[u8],
+        nullifiers: bool,
+        out: &mut Vec<u8>,
+        transaction: &mut Vec<u8>,
+        action: &mut Vec<u8>,
+    ) -> Result<(), Status> {
+        out.clear();
+        self.project_block_fields_into(block, nullifiers, out, transaction, action)
+            .map_err(|error| Status::from(IndexError::from(error)))
+    }
+
+    fn project_block_fields_into(
+        self,
+        block: &[u8],
+        nullifiers: bool,
+        projected: &mut Vec<u8>,
+        transaction: &mut Vec<u8>,
+        action: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
         for field in WireFields::new(block) {
             let field = field?;
             match field.number {
                 BLOCK_VTX => {
                     transaction.clear();
-                    let shielded =
-                        self.project_transaction_fields(field.value, nullifiers, &mut transaction)?;
+                    let shielded = self.project_transaction_fields(
+                        field.value,
+                        nullifiers,
+                        transaction,
+                        action,
+                    )?;
                     // As in `project_block`, a nullifier projection keeps each transaction.
                     if shielded || nullifiers {
-                        WireField::write_len(BLOCK_VTX, &transaction, &mut projected);
+                        WireField::write_len(BLOCK_VTX, transaction, projected);
                     }
                 }
                 BLOCK_CHAIN_METADATA if nullifiers => {
-                    WireField::write_len(BLOCK_CHAIN_METADATA, &[], &mut projected);
+                    WireField::write_len(BLOCK_CHAIN_METADATA, &[], projected);
                 }
                 _ => projected.extend_from_slice(field.bytes),
             }
         }
-        Ok(projected)
+        Ok(())
     }
 
     /// Writes the projection of one encoded compact transaction at the end of `out`. Returns
@@ -193,9 +224,9 @@ impl PoolSelection {
         transaction: &[u8],
         nullifiers: bool,
         out: &mut Vec<u8>,
+        action: &mut Vec<u8>,
     ) -> Result<bool, CodecError> {
         let mut shielded = false;
-        let mut action = Vec::new();
         for field in WireFields::new(transaction) {
             let field = field?;
             let keep = match field.number {
@@ -223,7 +254,7 @@ impl PoolSelection {
                     action.extend_from_slice(action_field.bytes);
                 }
             }
-            WireField::write_len(field.number, &action, out);
+            WireField::write_len(field.number, action, out);
         }
         Ok(shielded)
     }

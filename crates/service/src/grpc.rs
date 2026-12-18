@@ -5,10 +5,9 @@ use std::collections::HashSet;
 use tokio_stream::StreamExt;
 use tonic::{Request, Response, Status};
 use ztreamer_protocol::{
-    EncodedCompactBlock, proto, wire::compact_tx_streamer_server::CompactTxStreamer,
+    EncodedBlockRangeFrames, EncodedCompactBlock, EncodedRangeFrames, RpcStream, proto,
+    wire::compact_tx_streamer_server::CompactTxStreamer,
 };
-
-use ztreamer_protocol::RpcStream;
 
 use crate::CompactService;
 
@@ -197,5 +196,22 @@ impl CompactTxStreamer for CompactService {
     ) -> Result<Response<Self::GetAddressUtxosStreamStream>, Status> {
         let utxos = self.address_utxos(request.into_inner()).await?;
         Ok(Response::new(Box::pin(tokio_stream::iter(utxos.into_iter().map(Ok)))))
+    }
+}
+
+#[tonic::async_trait]
+impl EncodedBlockRangeFrames for CompactService {
+    async fn get_block_range_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+    ) -> Result<EncodedRangeFrames, Status> {
+        self.encoded_range_frames(request, false).await
+    }
+
+    async fn get_block_range_nullifiers_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+    ) -> Result<EncodedRangeFrames, Status> {
+        self.encoded_range_frames(request, true).await
     }
 }

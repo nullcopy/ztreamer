@@ -19,7 +19,9 @@ use super::{
     range_meta::RangeMetaTable,
     tree_tables::{TreeLows, TreeNodes},
 };
-use ztreamer_chain::codec::{CodecError, CompactBlockRecord, RangeDecoder, StoredBlock, TreeSizes};
+use ztreamer_chain::codec::{
+    CodecError, CompactBlockRecord, RangeDecoder, RawBlockRef, StoredBlock, TreeSizes,
+};
 
 type HeightDb = Database<U32<BigEndian>, Bytes>;
 type HeightIter<'txn> = RoIter<'txn, U32<BigEndian>, Bytes>;
@@ -66,15 +68,37 @@ impl Tables {
         state: IndexState,
         height: u32,
     ) -> Result<T, IndexError> {
+        self.read_with(txn, state, height, |range, h| range.read(h), T::decode)
+    }
+
+    /// Borrows the raw record envelope and protobuf payload at `height` from the table that holds
+    /// it under `state`.
+    pub(crate) fn read_ref<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        state: IndexState,
+        height: u32,
+    ) -> Result<RawBlockRef<'txn>, IndexError> {
+        self.read_with(txn, state, height, |range, h| range.read_ref(h), RawBlockRef::decode)
+    }
+
+    fn read_with<'txn, T>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        state: IndexState,
+        height: u32,
+        from_sealed: impl FnOnce(SealedRange<'txn>, u32) -> Result<T, CodecError>,
+        from_mutable: impl FnOnce(&'txn [u8]) -> Result<T, CodecError>,
+    ) -> Result<T, IndexError> {
         if state.durable_tip.is_none_or(|tip| height > tip.height) {
             return Err(IndexError::Coverage { height });
         }
         if state.sealed_through.is_some_and(|sealed| height <= sealed) {
             let range =
                 self.sealed_ranges.find(txn, height)?.ok_or(IndexError::Coverage { height })?;
-            return range.read(height).map_err(Into::into);
+            return from_sealed(range, height).map_err(Into::into);
         }
-        T::decode(self.mutable_blocks.get(txn, height)?.ok_or(IndexError::Coverage { height })?)
+        from_mutable(self.mutable_blocks.get(txn, height)?.ok_or(IndexError::Coverage { height })?)
             .map_err(Into::into)
     }
 
@@ -190,6 +214,12 @@ impl<'txn> SealedRange<'txn> {
     pub(crate) fn read<T: StoredBlock>(&self, height: u32) -> Result<T, CodecError> {
         let index = height.checked_sub(self.start).ok_or(CodecError::RangeIndex)?;
         self.decoder.record_as(index as usize)
+    }
+
+    /// Borrows the raw record envelope and protobuf payload at the absolute `height`.
+    pub(crate) fn read_ref(&self, height: u32) -> Result<RawBlockRef<'txn>, CodecError> {
+        let index = height.checked_sub(self.start).ok_or(CodecError::RangeIndex)?;
+        self.decoder.record_ref(index as usize)
     }
 
     /// Checks the chain of the range on top of the block below it, which has the hash `parent`

@@ -10,11 +10,13 @@ use zakura_chain::{block, orchard};
 use super::{
     IndexError, IndexState, RANGE_SIZE, TreeError,
     range_meta::RangeMeta,
-    tables::{Tables, range_start},
+    tables::{SealedRange, Tables, range_start},
     tree_tables::pool_size,
 };
 use crate::trees::{LowFrontier, TreeNode};
-use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes, decode_range_record};
+use ztreamer_chain::codec::{
+    CodecError, CompactBlockRecord, RawBlockRef, StoredBlock, TreeSizes, decode_range_record,
+};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
 /// The reads of an [`Index`](super::Index) in one LMDB read transaction. All reads of one
@@ -90,6 +92,30 @@ impl<'index> IndexSnapshot<'index> {
         &self,
         start: u32,
         end: u32,
+        emit: impl FnMut(T) -> bool,
+    ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, SealedRange::read::<T>, Tables::read::<T>, emit)
+    }
+
+    /// Reads the raw encoded blocks from `start` to `end`, both included, borrowing each protobuf
+    /// payload from the LMDB read transaction without per-block heap allocation.
+    ///
+    /// Returning `false` from `emit` stops cleanly.
+    pub fn read_raw_blocks(
+        &self,
+        start: u32,
+        end: u32,
+        emit: impl FnMut(RawBlockRef<'_>) -> bool,
+    ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, SealedRange::read_ref, Tables::read_ref, emit)
+    }
+
+    fn walk_blocks<'txn, T>(
+        &'txn self,
+        start: u32,
+        end: u32,
+        mut from_sealed: impl FnMut(&SealedRange<'txn>, u32) -> Result<T, CodecError>,
+        mut from_mutable: impl FnMut(&Tables, &'txn RoTxn<'_>, IndexState, u32) -> Result<T, IndexError>,
         mut emit: impl FnMut(T) -> bool,
     ) -> Result<(), IndexError> {
         let state = self.state;
@@ -113,7 +139,7 @@ impl<'index> IndexSnapshot<'index> {
                 let chunk_end =
                     if ascending { end.min(range.end()) } else { end.max(range.start()) };
                 loop {
-                    if !emit(range.read(height)?) {
+                    if !emit(from_sealed(&range, height)?) {
                         return Ok(());
                     }
                     if height == chunk_end {
@@ -121,7 +147,7 @@ impl<'index> IndexSnapshot<'index> {
                     }
                     height = if ascending { height + 1 } else { height - 1 };
                 }
-            } else if !emit(self.tables.read(&self.txn, state, height)?) {
+            } else if !emit(from_mutable(&self.tables, &self.txn, state, height)?) {
                 return Ok(());
             }
 

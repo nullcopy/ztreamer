@@ -1,11 +1,14 @@
 //! Versioned codecs for individual compact blocks and random-access 1,000-block ranges.
 
+mod raw;
+
 use std::fmt;
 
 use prost::{Message, bytes::Bytes};
 use zakura_chain::block;
 use ztreamer_protocol::{EncodedCompactBlock, compact_bytes, proto};
 
+pub use self::raw::RawBlockRef;
 use crate::{epk_shift, types::CompactTransaction};
 
 /// The number of blocks in a sealed range.
@@ -600,6 +603,19 @@ impl<'a> RangeDecoder<'a> {
 
     /// The record at `index` of the range, as `T`.
     pub fn record_as<T: StoredBlock>(&self, index: usize) -> Result<T, CodecError> {
+        let record = T::decode(self.record_bytes(index)?)?;
+        self.check_record_links(index, record.height(), record.hash(), record.previous_hash())?;
+        Ok(record)
+    }
+
+    /// Borrows the raw record envelope and protobuf payload at `index` without allocating.
+    pub fn record_ref(&self, index: usize) -> Result<RawBlockRef<'a>, CodecError> {
+        let record = RawBlockRef::decode(self.record_bytes(index)?)?;
+        self.check_record_links(index, record.height, record.hash, record.previous_hash)?;
+        Ok(record)
+    }
+
+    fn record_bytes(&self, index: usize) -> Result<&'a [u8], CodecError> {
         if index >= RANGE_SIZE as usize {
             return Err(CodecError::RangeIndex);
         }
@@ -607,15 +623,25 @@ impl<'a> RangeDecoder<'a> {
             self.body.get(self.offset(index)..self.offset(index + 1)).ok_or(CodecError::Length)?;
         let mut envelope = Reader::new(envelope);
         let record_len = envelope.count()?;
-        let record = T::decode(envelope.take(record_len)?)?;
+        let bytes = envelope.take(record_len)?;
         envelope.finish()?;
-        if self.start.checked_add(index as u32) != Some(record.height())
-            || (index == 0 && record.previous_hash() != self.first_previous_hash)
-            || (index + 1 == RANGE_SIZE as usize && record.hash() != self.terminal_hash)
+        Ok(bytes)
+    }
+
+    fn check_record_links(
+        &self,
+        index: usize,
+        height: u32,
+        hash: block::Hash,
+        previous_hash: block::Hash,
+    ) -> Result<(), CodecError> {
+        if self.start.checked_add(index as u32) != Some(height)
+            || (index == 0 && previous_hash != self.first_previous_hash)
+            || (index + 1 == RANGE_SIZE as usize && hash != self.terminal_hash)
         {
             return Err(CodecError::InvalidRange);
         }
-        Ok(record)
+        Ok(())
     }
 
     fn offset(&self, index: usize) -> usize {

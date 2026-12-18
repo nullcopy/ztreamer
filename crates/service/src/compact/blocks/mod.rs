@@ -1,19 +1,21 @@
 //! Block and block-range requests, served from the volatile head and the compact index. A
 //! block request by height above the visible tip is served from the node.
 
+mod frames;
 mod node;
 
 use std::sync::Arc;
 
 use tokio_stream::StreamExt;
-use tonic::Status;
+use tonic::{Request, Response, Status};
 use zakura_chain::block;
 use ztreamer_backend::{BlockHandle, StateBackend};
 use ztreamer_chain::codec::{EncodedBlockRecord, ProtobufBlockRecord, StoredBlock};
 use ztreamer_index::index::IndexError;
-use ztreamer_protocol::{EncodedCompactBlock, proto};
+use ztreamer_protocol::{EncodedCompactBlock, EncodedRangeFrames, proto};
+use ztreamer_sync::head::ServingSnapshot;
 
-use self::node::node_block;
+use self::{frames::RangeFrameCursor, node::node_block};
 use super::{
     BlockKey, CompactService, RpcStream, ensure_ready, reorganized,
     work_limit::{WorkClass, WorkPermit},
@@ -96,6 +98,36 @@ impl CompactService {
             }
             key => Ok((self.indexed_record_as(&snapshot, key, permit).await?, None)),
         }
+    }
+
+    /// Answers uncompressed `GetBlockRange` (`nullifiers = false`) or `GetBlockRangeNullifiers`
+    /// (`nullifiers = true`) with pre-framed, pre-batched gRPC chunks, bypassing per-block `Bytes`
+    /// allocations and tonic's `ProstEncoder`. Falls back to the standard path when transparent or
+    /// PQ overlays require full blocks from the node.
+    pub(crate) async fn encoded_range_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+        nullifiers: bool,
+    ) -> Result<EncodedRangeFrames, Status> {
+        let pools = PoolSelection::from_range_request(
+            &request.get_ref().pool_types,
+            nullifiers,
+            self.pq_compact_support,
+        )?;
+        let (start, end) = range_heights(request.get_ref())?;
+        if self.range_needs_full_blocks(pools, start, end) {
+            return Ok(EncodedRangeFrames::Fallback(request));
+        }
+        let admitted = self.admit_range(start, end).await?;
+        let stream = RangeFrameCursor::into_stream(
+            Arc::clone(&self.index),
+            admitted,
+            start,
+            end,
+            pools,
+            nullifiers,
+        );
+        Ok(EncodedRangeFrames::Frames(Response::new(stream)))
     }
 
     /// Answers `GetBlockRange`, or `GetBlockRangeNullifiers` when `nullifiers` is set.
@@ -193,12 +225,7 @@ impl CompactService {
                 && self.nu8_activation_height().is_some_and(|nu8| start.max(end) >= nu8))
     }
 
-    async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(
-        &self,
-        request: proto::BlockRange,
-        project: impl Fn(T) -> Result<B, Status> + Send + 'static,
-    ) -> Result<(RpcStream<B>, WorkPermit), Status> {
-        let (start, end) = range_heights(&request)?;
+    async fn admit_range(&self, start: u32, end: u32) -> Result<AdmittedRange, Status> {
         let snapshot = self.snapshot();
         ensure_ready(&snapshot)?;
         let visible_tip =
@@ -217,6 +244,16 @@ impl CompactService {
             return Err(Status::unavailable("canonical head source is stale"));
         }
         let permit = self.work_limit(WorkClass::Ranges).admit().await?;
+        Ok(AdmittedRange { snapshot, permit })
+    }
+
+    async fn range_as<T: StoredBlock + Send + 'static, B: Send + 'static>(
+        &self,
+        request: proto::BlockRange,
+        project: impl Fn(T) -> Result<B, Status> + Send + 'static,
+    ) -> Result<(RpcStream<B>, WorkPermit), Status> {
+        let (start, end) = range_heights(&request)?;
+        let AdmittedRange { snapshot, permit } = self.admit_range(start, end).await?;
         let stream_permit = permit.clone();
         let index = Arc::clone(&self.index);
         let ascending = start <= end;
@@ -242,19 +279,7 @@ impl CompactService {
                     return Some(block);
                 }
                 let height = cursor?;
-                let mut chunk_end = if ascending {
-                    height.saturating_add(63).min(end)
-                } else {
-                    height.saturating_sub(63).max(end)
-                };
-                let durable = durable_tip.is_some_and(|tip| height <= tip);
-                if let Some(tip) = durable_tip {
-                    if ascending && durable {
-                        chunk_end = chunk_end.min(tip);
-                    } else if !ascending && !durable {
-                        chunk_end = chunk_end.max(tip.saturating_add(1));
-                    }
-                }
+                let (chunk_end, durable) = next_chunk_end(height, end, ascending, durable_tip);
                 let mut chunk = Vec::with_capacity(64);
                 let result = if durable {
                     index.latest().and_then(|index_snapshot| {
@@ -280,18 +305,11 @@ impl CompactService {
                         other => Status::from(other),
                     }));
                 }
-                if let Some((last_hash, last_previous)) = last
-                    && let Some(first) = chunk.first()
+                if let Some(first) = chunk.first()
+                    && !chains_onto(last, first.hash(), first.previous_hash(), ascending)
                 {
-                    let continuous = if ascending {
-                        first.previous_hash() == last_hash
-                    } else {
-                        last_previous == first.hash()
-                    };
-                    if !continuous {
-                        cursor = None;
-                        return Some(Err(reorganized(first.height())));
-                    }
+                    cursor = None;
+                    return Some(Err(reorganized(first.height())));
                 }
                 cursor = (chunk_end != end)
                     .then(|| if ascending { chunk_end + 1 } else { chunk_end - 1 });
@@ -300,6 +318,45 @@ impl CompactService {
         })));
         Ok((stream, permit))
     }
+}
+
+pub(crate) struct AdmittedRange {
+    pub(crate) snapshot: ServingSnapshot,
+    pub(crate) permit: WorkPermit,
+}
+
+pub(crate) fn next_chunk_end(
+    height: u32,
+    end: u32,
+    ascending: bool,
+    durable_tip: Option<u32>,
+) -> (u32, bool) {
+    let mut chunk_end = if ascending {
+        height.saturating_add(63).min(end)
+    } else {
+        height.saturating_sub(63).max(end)
+    };
+    let durable = durable_tip.is_some_and(|tip| height <= tip);
+    if let Some(tip) = durable_tip {
+        if ascending && durable {
+            chunk_end = chunk_end.min(tip);
+        } else if !ascending && !durable {
+            chunk_end = chunk_end.max(tip.saturating_add(1));
+        }
+    }
+    (chunk_end, durable)
+}
+
+pub(crate) fn chains_onto(
+    last: Option<(block::Hash, block::Hash)>,
+    hash: block::Hash,
+    previous_hash: block::Hash,
+    ascending: bool,
+) -> bool {
+    let Some((last_hash, last_previous)) = last else {
+        return true;
+    };
+    if ascending { previous_hash == last_hash } else { last_previous == hash }
 }
 
 async fn full_block_for(
