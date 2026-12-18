@@ -10,11 +10,11 @@ use zakura_chain::{block, orchard};
 use super::{
     IndexError, IndexState, RANGE_SIZE, TreeError,
     range_meta::RangeMeta,
-    tables::{Tables, range_start},
+    tables::{SealedRange, Tables, range_start},
     tree_tables::pool_size,
 };
 use crate::trees::{LowFrontier, TreeNode};
-use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes, decode_range_record};
+use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
 /// The reads of an [`Index`](super::Index) in one LMDB read transaction. All reads of one
@@ -298,8 +298,9 @@ impl<'index> IndexSnapshot<'index> {
             if u64::from(start) != next_height {
                 return Err(IndexError::Continuity { height: next_height as u32 });
             }
-            let first = decode_range_record(bytes, 0)?;
-            let last = decode_range_record(bytes, RANGE_SIZE as usize - 1)?;
+            let range = SealedRange::new(start, bytes)?;
+            let first: CompactBlockRecord = range.read(start)?;
+            let last: CompactBlockRecord = range.read(range.end())?;
             if previous_hash.is_some_and(|hash| first.previous_hash != hash) {
                 return Err(IndexError::Continuity { height: start });
             }
