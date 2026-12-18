@@ -10,13 +10,14 @@ use std::{
 ///
 /// The threads run at the lowest priority: they hash on the cores that the block pipeline and
 /// the gRPC server leave idle, and give way to them. They hold no lock and no LMDB transaction,
-/// so a low priority cannot hold up another thread. With one thread, `f` runs on the caller, at
-/// its priority.
+/// so a low priority cannot hold up another thread. Passing `0` or `1` for `threads` runs `f`
+/// inline on the caller thread, at its priority.
 pub(crate) fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     if threads <= 1 || n <= 1 {
         return (0..n).map(f).collect();
     }
-    let block = n.div_ceil(threads * 8).max(1);
+    let threads = threads.min(n);
+    let block = n.div_ceil(threads.saturating_mul(8)).max(1);
     let blocks = n.div_ceil(block);
     let next = AtomicUsize::new(0);
     let mut parts: Vec<(usize, Vec<T>)> = thread::scope(|scope| {
@@ -58,3 +59,18 @@ fn lower_priority() {
 /// Other systems set the priority of the whole process. A worker keeps its priority there.
 #[cfg(not(target_os = "linux"))]
 const fn lower_priority() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_map_clamps_extreme_thread_counts_and_preserves_order() {
+        let expected: Vec<usize> = (0..17).map(|i| i * 3 + 1).collect();
+        for threads in [0, 1, 2, 4, 64, 1usize << (usize::BITS - 3), usize::MAX] {
+            assert_eq!(par_map(17, threads, |i| i * 3 + 1), expected, "threads={threads}");
+            assert_eq!(par_map(0, threads, |i| i), Vec::<usize>::new());
+            assert_eq!(par_map(1, threads, |i| i + 7), vec![7]);
+        }
+    }
+}

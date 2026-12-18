@@ -3,17 +3,17 @@
 use std::fmt;
 
 use heed::{RoTxn, WithTls};
-use incrementalmerkletree::frontier::Frontier;
 use sapling_crypto::Node as SaplingNode;
-use zakura_chain::{block, orchard};
+use zakura_chain::block;
 
 use super::{
     IndexError, IndexState, RANGE_SIZE, TreeError,
     range_meta::RangeMeta,
     tables::{SealedRange, Tables, range_start},
+    tree_run::OrchardNode,
     tree_tables::pool_size,
 };
-use crate::trees::{LowFrontier, TreeNode};
+use crate::trees::{EMPTY_TREE_RPC_BYTES, LowFrontier, RawLowFrontier, TreeNode};
 use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
@@ -199,8 +199,8 @@ impl<'index> IndexSnapshot<'index> {
         }
         Ok(Some(Frontiers {
             sapling: self.tree_rpc_bytes::<SaplingNode>(Pool::Sapling, height, sizes)?,
-            orchard: self.tree_rpc_bytes::<orchard::tree::Node>(Pool::Orchard, height, sizes)?,
-            ironwood: self.tree_rpc_bytes::<orchard::tree::Node>(Pool::Ironwood, height, sizes)?,
+            orchard: self.tree_rpc_bytes::<OrchardNode>(Pool::Orchard, height, sizes)?,
+            ironwood: self.tree_rpc_bytes::<OrchardNode>(Pool::Ironwood, height, sizes)?,
         }))
     }
 
@@ -229,7 +229,9 @@ impl<'index> IndexSnapshot<'index> {
         Ok(self.tables.tree_lows.at_or_below(&self.txn, pool, height)?.map(|(_, low)| low))
     }
 
-    /// The RPC encoding of the tree of `pool` at the end of `height`.
+    /// The RPC encoding of the tree of `pool` at the end of `height`, framed directly from the
+    /// 32-byte LMDB slices after validating every emitted node as a canonical `H` field element,
+    /// without rebuilding `Frontier` or `NoteCommitmentTree`.
     fn tree_rpc_bytes<H: TreeNode>(
         &self,
         pool: Pool,
@@ -238,15 +240,19 @@ impl<'index> IndexSnapshot<'index> {
     ) -> Result<Vec<u8>, IndexError> {
         let damaged = || IndexError::from(TreeError::Row { pool: pool.as_str() });
         let Some(position) = pool_size(sizes, pool).checked_sub(1) else {
-            return Ok(H::rpc_bytes(Frontier::empty()));
+            return Ok(EMPTY_TREE_RPC_BYTES.to_vec());
         };
-        let low = self
-            .tree_low::<H>(pool, height)?
+        let (_, raw_low) =
+            self.tables.tree_lows.raw_at_or_below(&self.txn, pool, height)?.ok_or_else(damaged)?;
+        let low = RawLowFrontier::decode(raw_low)
             .filter(|low| low.position() == position)
             .ok_or_else(damaged)?;
-        let frontier =
-            low.frontier(|level, index| self.tree_node(pool, level, index)?.ok_or_else(damaged))?;
-        Ok(H::rpc_bytes(frontier))
+        low.rpc_bytes::<H, _>(
+            |level, index| {
+                self.tables.tree_nodes.get_bytes(&self.txn, pool, level, index)?.ok_or_else(damaged)
+            },
+            damaged,
+        )
     }
 
     /// Checks sealed-range summaries and every mutable suffix row without rescanning sealed blocks.

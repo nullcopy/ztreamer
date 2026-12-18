@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use incrementalmerkletree::Level;
 
-use super::{DEPTH, LowFrontier, STORED_FROM, TreeNode, par_map};
+use super::{DEPTH, LowFrontier, STORED_FROM, TreeNode};
 
 /// The note commitments that a run of blocks adds to the tree of one pool.
 #[derive(Clone, Debug, Default)]
@@ -48,33 +48,27 @@ impl PoolLeaves {
         }
     }
 
-    /// Hashes each chunk that the commitments touch, on up to `threads` threads. `start` is the
-    /// low frontier at the end of the tree before the run, if that chunk is not full. Returns the
-    /// low frontier at the end of each block that adds commitments, and the node at level
-    /// [`STORED_FROM`] of each chunk that the run fills. Fails with the position of a commitment
-    /// that is not a leaf of the pool.
-    pub(crate) fn hash<H: TreeNode>(
-        &self,
-        start: Option<LowFrontier<H>>,
-        threads: usize,
-    ) -> Result<ChunkRows<H>, u64> {
-        let Some(last) = self.end().checked_sub(1).filter(|_| !self.commitments.is_empty()) else {
-            return Ok(ChunkRows::default());
-        };
-        let first_chunk = self.start >> STORED_FROM;
-        let chunks = (last >> STORED_FROM) - first_chunk + 1;
-        let parts = par_map(chunks as usize, threads, |offset| {
-            let chunk = first_chunk + offset as u64;
-            let carried = start.clone().filter(|low| low.position() >> STORED_FROM == chunk);
-            self.hash_chunk(chunk, carried)
-        });
-        let mut rows = ChunkRows::default();
-        for part in parts {
-            let part = part?;
-            rows.lows.extend(part.lows);
-            rows.roots.extend(part.roots);
+    /// The number of chunks that the commitments of the run touch.
+    pub(crate) const fn chunk_count(&self) -> usize {
+        if self.commitments.is_empty() {
+            return 0;
         }
-        Ok(rows)
+        let first_chunk = self.start >> STORED_FROM;
+        let last = self.end() - 1;
+        ((last >> STORED_FROM) - first_chunk + 1) as usize
+    }
+
+    /// Hashes the `offset`-th touched chunk of the run, carrying `start` if that low frontier
+    /// ends inside the chunk. Fails with the position of a commitment that is not a leaf of the
+    /// pool.
+    pub(crate) fn hash_chunk_at<H: TreeNode>(
+        &self,
+        offset: usize,
+        start: Option<&LowFrontier<H>>,
+    ) -> Result<ChunkRows<H>, u64> {
+        let chunk = (self.start >> STORED_FROM) + offset as u64;
+        let carried = start.filter(|low| low.position() >> STORED_FROM == chunk).cloned();
+        self.hash_chunk(chunk, carried)
     }
 
     /// Hashes the commitments of the run in `chunk`, from the low frontier `carried` that a

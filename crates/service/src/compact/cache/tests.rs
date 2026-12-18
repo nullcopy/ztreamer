@@ -253,7 +253,7 @@ async fn finalized_heights_invalidates_only_on_newer_deep_reorg_epoch() {
     let newer = ctx.service.snapshot();
     assert_eq!(newer.deep_reorg_epoch, older.deep_reorg_epoch + 1);
 
-    let mut fh = FinalizedHeights::new(16);
+    let fh = FinalizedHeights::new(16);
     fh.insert(10, hash(10), &newer);
     // Stale snapshot must miss without clearing newer epoch entries.
     assert!(fh.get(10, &older).is_none());
@@ -747,4 +747,231 @@ async fn taddress_stream_drop_cancels_pending_transaction_lookup() {
             .unwrap();
     assert_eq!(reply.data, vec![0x42; 32]);
     assert_eq!(backend.tx_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tree_state_cache_lru_evicts_least_recently_used_and_preserves_indexed_priority() {
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, CountingTreeBackend::default()).await;
+    let snapshot = ctx.service.snapshot();
+
+    let state = |height: u64, tag: &str| {
+        Arc::new(proto::TreeState {
+            network: "main".into(),
+            height,
+            hash: hash(height as u32).to_string(),
+            time: height as u32,
+            sapling_tree: tag.into(),
+            orchard_tree: String::new(),
+            ironwood_tree: String::new(),
+        })
+    };
+
+    // Capacity 0 disables caching completely.
+    let disabled = TreeStateCache::new(0);
+    disabled.insert(1, hash(1), state(1, "disabled"), TreeStateSource::Indexed, &snapshot);
+    assert_eq!(disabled.len(), 0);
+    assert!(disabled.get_by_hash(&hash(1)).is_none());
+    assert!(disabled.get_finalized_height(1, &snapshot).is_none());
+
+    // Capacity 1 retains only the newest entry.
+    let single = TreeStateCache::new(1);
+    single.insert(1, hash(1), state(1, "one"), TreeStateSource::Indexed, &snapshot);
+    single.insert(2, hash(2), state(2, "two"), TreeStateSource::Indexed, &snapshot);
+    assert_eq!(single.len(), 1);
+    assert!(single.get_by_hash(&hash(1)).is_none());
+    assert_eq!(single.get_finalized_height(2, &snapshot).unwrap().sapling_tree, "two");
+
+    let cache = Arc::new(TreeStateCache::new(2));
+    cache.insert(1, hash(1), state(1, "backend-1"), TreeStateSource::Backend, &snapshot);
+    cache.insert(2, hash(2), state(2, "indexed-2"), TreeStateSource::Indexed, &snapshot);
+    assert_eq!(cache.len(), 2);
+
+    // Backend insert must not overwrite an Indexed entry, and Indexed supersedes Backend.
+    cache.insert(2, hash(2), state(2, "backend-2"), TreeStateSource::Backend, &snapshot);
+    assert_eq!(cache.get_by_hash(&hash(2)).unwrap().sapling_tree, "indexed-2");
+    cache.insert(1, hash(1), state(1, "indexed-1"), TreeStateSource::Indexed, &snapshot);
+    assert_eq!(cache.get_by_hash(&hash(1)).unwrap().sapling_tree, "indexed-1");
+
+    // Touching height 1 via shared read makes height 2 the LRU victim when height 3 enters.
+    assert_eq!(cache.get_finalized_height(1, &snapshot).unwrap().sapling_tree, "indexed-1");
+    cache.insert(3, hash(3), state(3, "indexed-3"), TreeStateSource::Indexed, &snapshot);
+    assert_eq!(cache.len(), 2);
+    assert!(cache.get_by_hash(&hash(2)).is_none());
+    assert_eq!(cache.get_finalized_height(1, &snapshot).unwrap().sapling_tree, "indexed-1");
+    assert_eq!(cache.get_finalized_height(3, &snapshot).unwrap().sapling_tree, "indexed-3");
+
+    // Failed compute (such as INTERNAL from a damaged/noncanonical LMDB tree row) is never cached.
+    let err = cache
+        .get_or_compute(4, hash(4), &snapshot, || async {
+            Err(tonic::Status::internal("damaged tree row"))
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Internal);
+    assert!(cache.get_by_hash(&hash(4)).is_none());
+
+    // Real parallel OS threads overlap shared reads with a concurrent writer without blocking or
+    // corrupting recency/entries.
+    let concurrent = Arc::new(TreeStateCache::new(16));
+    concurrent.insert(1, hash(1), state(1, "hot-1"), TreeStateSource::Indexed, &snapshot);
+    let os_barrier = std::sync::Barrier::new(5);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let cache = Arc::clone(&concurrent);
+            let snapshot = snapshot.clone();
+            let barrier = &os_barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                for _ in 0..128 {
+                    if let Some(hit) = cache.get_finalized_height(1, &snapshot) {
+                        assert_eq!(hit.sapling_tree, "hot-1");
+                    }
+                }
+            });
+        }
+        let cache = Arc::clone(&concurrent);
+        let snapshot = snapshot.clone();
+        let barrier = &os_barrier;
+        scope.spawn(move || {
+            barrier.wait();
+            for h in 2u32..32 {
+                let s = Arc::new(proto::TreeState {
+                    network: "main".into(),
+                    height: u64::from(h),
+                    hash: hash(h).to_string(),
+                    time: h,
+                    sapling_tree: format!("entry-{h}"),
+                    orchard_tree: String::new(),
+                    ironwood_tree: String::new(),
+                });
+                cache.insert(h, hash(h), s, TreeStateSource::Indexed, &snapshot);
+            }
+        });
+    });
+    assert!(concurrent.len() <= 16);
+}
+
+#[tokio::test]
+async fn finalized_heights_evicts_lru_fast_paths_same_hash_and_replaces_changed_hash() {
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, CountingTreeBackend::default()).await;
+    let snapshot = ctx.service.snapshot();
+
+    let heights = FinalizedHeights::new(2);
+    heights.insert(1, hash(1), &snapshot);
+    heights.insert(2, hash(2), &snapshot);
+
+    // Re-inserting the same hash takes the shared-read fast path and refreshes recency so height 2
+    // becomes the LRU victim when height 3 enters.
+    heights.insert(1, hash(1), &snapshot);
+    heights.insert(3, hash(3), &snapshot);
+    assert_eq!(heights.get(1, &snapshot), Some(hash(1)));
+    assert_eq!(heights.get(2, &snapshot), None);
+    assert_eq!(heights.get(3, &snapshot), Some(hash(3)));
+
+    // Replacing a height with a different hash updates the stored hash under the write lock.
+    heights.insert(3, hash(99), &snapshot);
+    assert_eq!(heights.get(3, &snapshot), Some(hash(99)));
+
+    // Advancing deep_reorg_epoch invalidates prior entries; a stale snapshot cannot overwrite a
+    // newer epoch.
+    let mut next_epoch = snapshot.clone();
+    next_epoch.deep_reorg_epoch += 1;
+    assert_eq!(heights.get(1, &next_epoch), None);
+    heights.insert(1, hash(101), &next_epoch);
+    heights.insert(1, hash(1), &snapshot);
+    assert_eq!(heights.get(1, &next_epoch), Some(hash(101)));
+}
+
+#[tokio::test]
+async fn tx_cache_lru_evicts_least_recently_used_within_byte_budget() {
+    let records: Vec<_> = (0..=140).map(|h| record(h, Vec::new())).collect();
+    let ctx = EphemeralService::with_backend(&records, None, CountingTreeBackend::default()).await;
+    let snapshot = ctx.service.snapshot();
+
+    async fn insert_tx(
+        cache: &TransactionCache,
+        snap: &ServingSnapshot,
+        txid: transaction::Hash,
+        payload: Vec<u8>,
+    ) -> proto::RawTransaction {
+        cache
+            .get_or_fetch(
+                txid,
+                || snap.clone(),
+                || {
+                    let payload = payload.clone();
+                    async move {
+                        Ok(Some(RawMinedTransaction {
+                            data: payload,
+                            height: block::Height(10),
+                            block_hash: None,
+                        }))
+                    }
+                },
+                |_, _| async { BlockCheck::Canonical },
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    // Each 64-byte tx accounts for 64 + 256 = 320 bytes; budget 640 fits 2 entries exactly.
+    let cache = TransactionCache::new(640);
+    let tx_a = transaction::Hash([0xa1; 32]);
+    let tx_b = transaction::Hash([0xb2; 32]);
+    let tx_c = transaction::Hash([0xc3; 32]);
+    insert_tx(&cache, &snapshot, tx_a, vec![1u8; 64]).await;
+    insert_tx(&cache, &snapshot, tx_b, vec![2u8; 64]).await;
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), 640);
+
+    // Oversize payload (641 bytes accounted > 640 budget) is returned but not cached and must not
+    // evict existing entries.
+    let tx_huge = transaction::Hash([0xee; 32]);
+    let huge = insert_tx(&cache, &snapshot, tx_huge, vec![9u8; 385]).await;
+    assert_eq!(huge.data.len(), 385);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), 640);
+    assert!(cache.get(&tx_huge, &snapshot).is_none());
+
+    // Touch tx_a so tx_b is the least recently used entry; a 64-byte tx_c (320 accounted bytes)
+    // evicts only tx_b and keeps tx_a.
+    assert_eq!(cache.get(&tx_a, &snapshot).unwrap().data, vec![1u8; 64]);
+    insert_tx(&cache, &snapshot, tx_c, vec![3u8; 64]).await;
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.bytes(), 640);
+    assert!(cache.get(&tx_b, &snapshot).is_none());
+    assert_eq!(cache.get(&tx_a, &snapshot).unwrap().data, vec![1u8; 64]);
+    assert_eq!(cache.get(&tx_c, &snapshot).unwrap().data, vec![3u8; 64]);
+
+    // A 65-byte payload (321 accounted bytes, 1 byte over half the budget) cannot coexist with
+    // either 320-byte entry, so it evicts both tx_c and tx_a in one insert.
+    let tx_d = transaction::Hash([0xd4; 32]);
+    insert_tx(&cache, &snapshot, tx_d, vec![4u8; 65]).await;
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.bytes(), 321);
+    assert!(cache.get(&tx_a, &snapshot).is_none());
+    assert!(cache.get(&tx_c, &snapshot).is_none());
+    assert_eq!(cache.get(&tx_d, &snapshot).unwrap().data, vec![4u8; 65]);
+
+    // Multi-victim displacement with O(1) LruCache eviction: fill 512 small entries, then insert
+    // one large entry that displaces all of them.
+    let large_budget = 512 * 320;
+    let bulk = TransactionCache::new(large_budget);
+    for i in 0..512u32 {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        insert_tx(&bulk, &snapshot, transaction::Hash(id), vec![0x11; 64]).await;
+    }
+    assert_eq!(bulk.len(), 512);
+    assert_eq!(bulk.bytes(), large_budget);
+
+    let big_id = transaction::Hash([0xff; 32]);
+    let big_len = large_budget - 256;
+    insert_tx(&bulk, &snapshot, big_id, vec![0x22; big_len]).await;
+    assert_eq!(bulk.len(), 1);
+    assert_eq!(bulk.bytes(), large_budget);
+    assert_eq!(bulk.get(&big_id, &snapshot).unwrap().data.len(), big_len);
 }
