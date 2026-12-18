@@ -407,8 +407,11 @@ impl Index {
         let writer = IndexWriter::start_install(&self.env, self.tables, start)?;
         blob_check.map_err(|mismatch| IndexError::Blob { start, mismatch })?;
         let state = writer.state();
-        let chain = SealedRange::new(start, blob)?
-            .check_chain(state.install_parent_hash(), state.tree_sizes)?;
+        let range = SealedRange::from_envelope(blob)?;
+        if range.start() != start {
+            return Err(IndexError::RangeBlob { height: start });
+        }
+        let chain = range.check_chain(state.install_parent_hash(), state.tree_sizes)?;
         writer.install(start, blob, &chain, meta)
     }
 

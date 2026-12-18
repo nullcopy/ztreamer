@@ -155,7 +155,7 @@ impl HeightTable<Sealed> {
         let Some(bytes) = self.get(txn, start)? else {
             return Ok(None);
         };
-        Ok(Some(SealedRange::new(start, bytes)?))
+        Ok(Some(SealedRange::new_trusted(start, bytes)?))
     }
 }
 
@@ -166,16 +166,29 @@ pub(crate) struct SealedRange<'txn> {
 }
 
 impl<'txn> SealedRange<'txn> {
-    /// Parses the envelope of the packed range `bytes`. `start` is the key of the range.
+    /// Parses the envelope and validates the full offset table of the packed range `bytes`,
+    /// checking that its start height matches the key `start`.
     pub(crate) fn new(start: u32, bytes: &'txn [u8]) -> Result<Self, CodecError> {
-        Ok(Self { start, decoder: RangeDecoder::new(bytes)? })
+        Self::with_start(start, RangeDecoder::new(bytes)?)
     }
 
-    /// Parses the envelope of the packed range `bytes`. The first height of the envelope is the
-    /// start of the range.
+    /// Parses the envelope of an already-validated packed range `bytes` in O(1), without scanning
+    /// interior offset-table entries, checking that its start height matches the key `start`.
+    pub(crate) fn new_trusted(start: u32, bytes: &'txn [u8]) -> Result<Self, CodecError> {
+        Self::with_start(start, RangeDecoder::new_trusted(bytes)?)
+    }
+
+    /// Parses the envelope and validates the full offset table of the packed range `bytes`. The
+    /// first height of the envelope is the start of the range.
     pub(crate) fn from_envelope(bytes: &'txn [u8]) -> Result<Self, CodecError> {
         let decoder = RangeDecoder::new(bytes)?;
         Ok(Self { start: decoder.start(), decoder })
+    }
+
+    fn with_start(start: u32, decoder: RangeDecoder<'txn>) -> Result<Self, CodecError> {
+        (decoder.start() == start)
+            .then_some(Self { start, decoder })
+            .ok_or(CodecError::InvalidRange)
     }
 
     pub(crate) const fn start(&self) -> u32 {
@@ -415,5 +428,35 @@ mod tests {
             ));
         }
         assert!(sealed_ranges.find(&txn, 2_000).unwrap().is_none());
+    }
+
+    #[test]
+    fn sealed_range_rejects_mismatched_key_and_corrupt_interior_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open_index(dir.path());
+        let records: Vec<_> = (1_000..2_000).map(|height| record(height, Vec::new())).collect();
+        let blob = encode_range(&records).unwrap();
+        let mut txn = index.env.write_txn().unwrap();
+        let sealed_ranges = index.tables.sealed_ranges;
+
+        // Storing range 1_000..2_000 under key 0 must fail on key/envelope start mismatch.
+        sealed_ranges.put(&mut txn, 0, &blob).unwrap();
+        assert!(matches!(
+            sealed_ranges.find(&txn, 7),
+            Err(IndexError::Codec(CodecError::InvalidRange))
+        ));
+        assert_eq!(SealedRange::new(0, &blob).err(), Some(CodecError::InvalidRange));
+
+        // Corrupting an interior offset makes strict open fail while trusted find still serves
+        // unaffected heights and rejects the corrupted height.
+        let mut bad = blob;
+        let offset_pos =
+            ztreamer_chain::codec::RANGE_ENVELOPE_BYTES + 500 * std::mem::size_of::<u32>();
+        bad[offset_pos..offset_pos + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(SealedRange::new(1_000, &bad).err(), Some(CodecError::Length));
+        sealed_ranges.put(&mut txn, 1_000, &bad).unwrap();
+        let range = sealed_ranges.find(&txn, 1_000).unwrap().unwrap();
+        assert_eq!(range.read::<CompactBlockRecord>(1_000).unwrap().height, 1_000);
+        assert_eq!(range.read::<CompactBlockRecord>(1_500), Err(CodecError::Length));
     }
 }

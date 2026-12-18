@@ -16,7 +16,7 @@ use ztreamer_snapshot::{
 
 use super::{
     BlockId, IndexError, IndexSnapshot, RANGE_SIZE, TreeError,
-    tables::{Tables, range_start},
+    tables::{SealedRange, Tables, range_start},
     tree_run::{OrchardNode, PoolHashed, TreeRun},
 };
 use crate::trees::{TreeExtension, par_map};
@@ -79,8 +79,8 @@ impl TreeRead {
             let start = range_start(height);
             let blob =
                 snapshot.sealed_range_bytes(start)?.ok_or(IndexError::Coverage { height })?;
-            let end =
-                RangeDecoder::new(blob)?.record_as::<RecordTreeMeta>(RANGE_SIZE as usize - 1)?;
+            let range = SealedRange::new_trusted(start, blob)?;
+            let end: RecordTreeMeta = range.read(range.end())?;
             if (!fits(end.height, end.end_tree_sizes)? || blob.len() > remaining) && height != first
             {
                 return Ok(Some(read));
@@ -109,7 +109,7 @@ impl TreeRead {
     pub(crate) fn decode(self, threads: usize) -> Result<TreeRun, IndexError> {
         let Self { mut run, sealed, mutable } = self;
         for (blob, from) in sealed {
-            let decoder = RangeDecoder::new(&blob)?;
+            let decoder = RangeDecoder::new_trusted(&blob)?;
             let records =
                 par_map(RANGE_SIZE as usize - from, threads, |at| decoder.record(from + at));
             for record in records {
