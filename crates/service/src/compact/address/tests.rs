@@ -1,4 +1,9 @@
-use std::{collections::HashSet, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    ops::RangeInclusive,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use sapling_crypto::Node as SaplingNode;
 use tokio::sync::{mpsc, watch};
@@ -8,7 +13,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     block, ironwood, orchard,
     parameters::Network,
-    serialization::ZcashDeserialize as _,
+    serialization::{ZcashDeserialize as _, ZcashSerialize as _},
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, Transaction, UnminedTx},
     transparent,
@@ -44,7 +49,29 @@ struct PqMockBackend {
     /// If `None`, all format-0 PQ schemes are covered.
     indexed_schemes: Option<HashSet<u8>>,
     utxos: Vec<AddressUtxo>,
-    pq_tx: Option<Arc<Transaction>>,
+    history: Arc<Mutex<HistoryState>>,
+}
+
+struct HistoryState {
+    tip: u32,
+    indexed: u32,
+    fork: u8,
+    transactions: Vec<(u32, Arc<Transaction>)>,
+    lookups: Vec<RangeInclusive<block::Height>>,
+}
+
+impl Default for HistoryState {
+    fn default() -> Self {
+        Self { tip: 100, indexed: 100, fork: 1, transactions: Vec::new(), lookups: Vec::new() }
+    }
+}
+
+impl HistoryState {
+    fn hash(&self, height: u32) -> block::Hash {
+        let mut hash = [self.fork; 32];
+        hash[..4].copy_from_slice(&height.to_le_bytes());
+        block::Hash(hash)
+    }
 }
 
 impl PqMockBackend {
@@ -79,8 +106,28 @@ impl StateBackend for PqMockBackend {
         self.pq_enabled
     }
 
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        if address.is_pq() && !self.pq_enabled {
+            return Err(BackendError::Unimplemented("PQ disabled".into()));
+        }
+        self.check_schemes([address])
+    }
+
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
-        Ok(Some(block::Height(100)))
+        Ok(Some(block::Height(self.history.lock().unwrap().tip)))
+    }
+
+    async fn pq_history_tip(&self) -> Result<(block::Height, block::Hash), BackendError> {
+        let state = self.history.lock().unwrap();
+        Ok((block::Height(state.tip), state.hash(state.tip)))
+    }
+
+    async fn pq_indexed_hash(&self, height: block::Height) -> Result<block::Hash, BackendError> {
+        let state = self.history.lock().unwrap();
+        if height.0 > state.indexed.min(state.tip) {
+            return Err(BackendError::Unavailable("index behind".into()));
+        }
+        Ok(state.hash(height.0))
     }
 
     async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
@@ -98,9 +145,9 @@ impl StateBackend for PqMockBackend {
         &self,
         hash: transaction::Hash,
     ) -> Result<Option<MinedTransaction>, BackendError> {
-        Ok(self.pq_tx.as_ref().filter(|tx| tx.hash() == hash).map(|tx| MinedTransaction {
-            transaction: Arc::clone(tx).into(),
-            height: block::Height(50),
+        let state = self.history.lock().unwrap();
+        Ok(state.transactions.iter().find(|(_, tx)| tx.hash() == hash).map(|(height, tx)| {
+            MinedTransaction { transaction: Arc::clone(tx).into(), height: block::Height(*height) }
         }))
     }
 
@@ -135,11 +182,19 @@ impl StateBackend for PqMockBackend {
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,
-        _heights: RangeInclusive<block::Height>,
+        heights: RangeInclusive<block::Height>,
     ) -> Result<Vec<transaction::Hash>, BackendError> {
         self.check_schemes(std::iter::once(&address))?;
         if address.is_pq() {
-            Ok(self.pq_tx.iter().map(|tx| tx.hash()).collect())
+            let mut state = self.history.lock().unwrap();
+            let ids = state
+                .transactions
+                .iter()
+                .filter(|(height, _)| heights.contains(&block::Height(*height)))
+                .map(|(_, tx)| tx.hash())
+                .collect();
+            state.lookups.push(heights);
+            Ok(ids)
         } else {
             Ok(Vec::new())
         }
@@ -205,6 +260,222 @@ fn block_filter(address: String) -> proto::TransparentAddressBlockFilter {
     }
 }
 
+fn history_service() -> (CompactService, tempfile::TempDir, Arc<Mutex<HistoryState>>) {
+    let history = Arc::new(Mutex::new(HistoryState::default()));
+    let (service, dir) = service_with_backend(PqMockBackend {
+        pq_enabled: true,
+        indexed_schemes: Some(HashSet::from([1])),
+        history: Arc::clone(&history),
+        utxos: Vec::new(),
+    });
+    (service, dir, history)
+}
+
+fn pq_request(start: u64, end: Option<u64>) -> proto::TransparentAddressBlockFilter {
+    let id = |height| proto::BlockId { height, hash: Vec::new() };
+    proto::TransparentAddressBlockFilter {
+        address: sample_pq_address(&Network::Mainnet).to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(id(start)),
+            end: end.map(id),
+            pool_types: Vec::new(),
+        }),
+    }
+}
+
+async fn history(
+    service: &CompactService,
+    txids: bool,
+    filter: proto::TransparentAddressBlockFilter,
+) -> Result<ztreamer_protocol::RpcStream<proto::RawTransaction>, tonic::Status> {
+    let request = Request::new(filter);
+    if txids {
+        service.get_taddress_txids(request).await
+    } else {
+        service.get_taddress_transactions(request).await
+    }
+    .map(tonic::Response::into_inner)
+}
+
+#[tokio::test]
+async fn pq_history_requires_height_bounds_and_never_clamps_or_reverses() {
+    let (service, _dir, state) = history_service();
+    for txids in [false, true] {
+        for start in [95, 101] {
+            let err = history(&service, txids, pq_request(start, Some(105))).await.err().unwrap();
+            assert_eq!(err.code(), tonic::Code::Unavailable);
+        }
+        let mut no_start = pq_request(1, None);
+        no_start.range.as_mut().unwrap().start = None;
+        let mut start_hash = pq_request(1, None);
+        start_hash.range.as_mut().unwrap().start.as_mut().unwrap().hash = vec![7; 32];
+        let mut end_hash = pq_request(1, Some(0));
+        end_hash.range.as_mut().unwrap().end.as_mut().unwrap().hash = vec![7; 32];
+        for request in [
+            no_start,
+            start_hash,
+            end_hash,
+            pq_request(101, Some(100)),
+            pq_request(1, Some(u64::MAX)),
+        ] {
+            let err = history(&service, txids, request).await.err().unwrap();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        }
+        for end in [None, Some(0)] {
+            let mut rows = history(&service, txids, pq_request(101, end)).await.unwrap();
+            assert!(rows.next().await.is_none());
+        }
+    }
+    assert!(state.lock().unwrap().lookups.is_empty());
+}
+
+#[tokio::test]
+async fn empty_pq_history_needs_index_coverage_and_a_canonical_end_at_eof() {
+    for txids in [false, true] {
+        for end in [None, Some(0), Some(100)] {
+            let (service, _dir, state) = history_service();
+            state.lock().unwrap().indexed = 99;
+            let err = history(&service, txids, pq_request(99, end)).await.err().unwrap();
+            assert_eq!(err.code(), tonic::Code::Unavailable);
+            let mut rows = history(&service, txids, pq_request(99, Some(99))).await.unwrap();
+            assert!(rows.next().await.is_none());
+
+            state.lock().unwrap().indexed = 100;
+            let mut empty = history(&service, txids, pq_request(99, end)).await.unwrap();
+            state.lock().unwrap().fork += 1;
+            assert_eq!(empty.next().await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pq_history_pins_the_tip_and_deduplicates_in_chain_order() {
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let (first, second) = (&block.transactions[0], &block.transactions[1]);
+    for txids in [false, true] {
+        for end in [None, Some(0), Some(100)] {
+            let (service, _dir, state) = history_service();
+            state.lock().unwrap().transactions = vec![
+                (99, first.clone()),
+                (100, second.clone()),
+                (99, first.clone()),
+                (100, second.clone()),
+            ];
+            let mut rows = history(&service, txids, pq_request(99, end)).await.unwrap();
+            {
+                let mut state = state.lock().unwrap();
+                assert_eq!(state.lookups, [block::Height(99)..=block::Height(100)]);
+                state.tip = 101;
+                state.indexed = 101;
+            }
+            for (height, tx) in [(99, first), (100, second)] {
+                let row = rows.next().await.unwrap().unwrap();
+                assert_eq!(row.height, height);
+                assert_eq!(row.data, tx.zcash_serialize_to_vec().unwrap());
+            }
+            assert!(rows.next().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn pq_history_fails_on_a_reorg_or_invalid_transaction_after_a_prefix() {
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    for txids in [false, true] {
+        let changes: [fn(&mut HistoryState); 5] = [
+            |state| state.fork += 1,
+            |state| state.transactions.truncate(1),
+            |state| state.transactions[1].0 = 98,
+            |state| state.transactions[1].0 = 101,
+            |state| state.transactions[1].0 = 0,
+        ];
+        for change in changes {
+            let (service, _dir, state) = history_service();
+            state.lock().unwrap().transactions =
+                vec![(99, block.transactions[0].clone()), (100, block.transactions[1].clone())];
+            let mut rows = history(&service, txids, pq_request(99, Some(100))).await.unwrap();
+            assert_eq!(rows.next().await.unwrap().unwrap().height, 99);
+            change(&mut state.lock().unwrap());
+            assert_eq!(rows.next().await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
+        }
+        let (service, _dir, state) = history_service();
+        state.lock().unwrap().transactions = vec![(100, block.transactions[0].clone())];
+        let mut rows = history(&service, txids, pq_request(100, Some(100))).await.unwrap();
+        assert_eq!(rows.next().await.unwrap().unwrap().height, 100);
+        state.lock().unwrap().indexed = 99;
+        assert_eq!(rows.next().await.unwrap().unwrap_err().code(), tonic::Code::Unavailable);
+    }
+}
+
+#[tokio::test]
+#[allow(deprecated)] // Both history RPCs have the same completion guarantee.
+async fn remote_pq_history_rejects_a_wrong_block_after_a_row_over_grpc() {
+    use serde_json::json;
+    use zakura_rpc::client::{GetBlockchainInfoResponse, TransactionObject};
+    use ztreamer_remote::{
+        RemoteBackend, RpcClient, ZakuraClient,
+        test_utils::{MockNode, Reply},
+    };
+
+    let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
+    let txs = &block.transactions[..2];
+    let ids = [txs[0].hash().to_string(), txs[1].hash().to_string()];
+    let mock = MockNode::start(move |_, request| {
+        let params = &request.body["params"];
+        let result = match request.body["method"].as_str().unwrap() {
+            "getblockchaininfo" => {
+                let mut info = json!(GetBlockchainInfoResponse::default());
+                info["blocks"] = json!(100);
+                info["bestblockhash"] = json!(block::Hash([100; 32]).to_string());
+                info
+            }
+            "getblockcount" => json!(100),
+            "getblockhash" if params[0] == 0 => json!(Network::Mainnet.genesis_hash().to_string()),
+            "getblockhash" => {
+                json!(block::Hash([params[0].as_u64().unwrap() as u8; 32]).to_string())
+            }
+            "getaddressbalance" => json!({"balance": 0, "received": 0}),
+            "getaddresstxids" if params[0]["start"] == 99 => {
+                assert_eq!(params[0]["end"], 100);
+                json!(ids)
+            }
+            "getaddresstxids" | "getaddressutxos" => json!([]),
+            "getrawtransaction" => {
+                let i = usize::from(params[0] == ids[1]);
+                let tx = &block.transactions[i];
+                // Both heights are in range; only the first containing block is canonical.
+                json!(TransactionObject::from_transaction(
+                    tx,
+                    Some(block::Height(99 + i as u32)),
+                    Some(1),
+                    &Network::Mainnet,
+                    None,
+                    Some(block::Hash([99; 32])),
+                    Some(true),
+                    tx.hash(),
+                ))
+            }
+            _ => return Reply::Close,
+        };
+        Reply::Result(result)
+    })
+    .await;
+    let node = ZakuraClient::new(RpcClient::new(mock.config()).unwrap());
+    let backend = RemoteBackend::connect(node, Network::Mainnet).await.unwrap();
+    let ctx = crate::test_utils::EphemeralService::with_backend(&[], None, backend).await;
+    let server = LocalServer::serve(ctx.service).await;
+    let mut client = Client::connect(server.endpoint.clone()).await.unwrap();
+    for mut rows in [
+        client.get_taddress_transactions(pq_request(99, None)).await.unwrap().into_inner(),
+        client.get_taddress_txids(pq_request(99, Some(0))).await.unwrap().into_inner(),
+    ] {
+        assert_eq!(rows.message().await.unwrap().unwrap().height, 99);
+        assert_eq!(rows.message().await.unwrap_err().code(), tonic::Code::Unavailable);
+    }
+    drop(client);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn pq_utxos_balance_and_transactions_work_end_to_end() {
     let block = block::Block::zcash_deserialize(BLOCK_MAINNET_949496_BYTES.as_slice()).unwrap();
@@ -217,7 +488,10 @@ async fn pq_utxos_balance_and_transactions_work_end_to_end() {
     let backend = PqMockBackend {
         pq_enabled: true,
         indexed_schemes: Some(HashSet::from([1])),
-        pq_tx: Some(sample_tx),
+        history: Arc::new(Mutex::new(HistoryState {
+            transactions: vec![(50, sample_tx)],
+            ..Default::default()
+        })),
         utxos: vec![
             AddressUtxo {
                 address: legacy_addr,
@@ -317,7 +591,7 @@ async fn pq_addresses_return_unimplemented_across_all_address_rpcs_without_backe
         pq_enabled: false,
         indexed_schemes: None,
         utxos: Vec::new(),
-        pq_tx: None,
+        history: Default::default(),
     });
     assert!(!service.lightd_info().pq_transparent_support);
     assert!(!service.lightd_info().pq_compact_support);
@@ -368,7 +642,7 @@ async fn malformed_wrong_network_and_out_of_range_pq_utxos_return_expected_statu
     let (service, _dir) = service_with_backend(PqMockBackend {
         pq_enabled: true,
         indexed_schemes: Some(HashSet::from([1])),
-        pq_tx: None,
+        history: Default::default(),
         utxos: vec![AddressUtxo {
             address: pq_addr,
             outpoint: transparent::OutPoint {
@@ -430,7 +704,7 @@ async fn unknown_format_0_scheme_is_served_when_indexed_and_unimplemented_when_n
     let (covered, _dir1) = service_with_backend(PqMockBackend {
         pq_enabled: true,
         indexed_schemes: None,
-        pq_tx: None,
+        history: Default::default(),
         utxos: vec![AddressUtxo {
             address: unknown_addr,
             outpoint: transparent::OutPoint { hash: transaction::Hash([0x12; 32]), index: 1 },
@@ -474,7 +748,7 @@ async fn unknown_format_0_scheme_is_served_when_indexed_and_unimplemented_when_n
     let (bonsai_only, _dir2) = service_with_backend(PqMockBackend {
         pq_enabled: true,
         indexed_schemes: Some(HashSet::from([1])),
-        pq_tx: None,
+        history: Default::default(),
         utxos: Vec::new(),
     });
     assert_eq!(
@@ -534,7 +808,7 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
     let (service, _dir) = service_with_backend(PqMockBackend {
         pq_enabled: false,
         indexed_schemes: None,
-        pq_tx: None,
+        history: Default::default(),
         utxos: Vec::new(),
     });
 
@@ -629,7 +903,7 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
     let (enabled, _dir2) = service_with_backend(PqMockBackend {
         pq_enabled: true,
         indexed_schemes: Some(HashSet::from([1])),
-        pq_tx: None,
+        history: Default::default(),
         utxos: vec![AddressUtxo {
             address: sample_pq_address(&Network::Mainnet),
             outpoint: transparent::OutPoint { hash: transaction::Hash([0xaa; 32]), index: 0 },

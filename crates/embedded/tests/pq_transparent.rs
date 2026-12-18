@@ -2,6 +2,7 @@
 
 use std::{collections::HashSet, sync::Arc};
 
+use tokio_stream::StreamExt as _;
 use tower::ServiceExt as _;
 use zakura_chain::{
     amount::{Amount, NonNegative},
@@ -10,7 +11,7 @@ use zakura_chain::{
     ironwood, orchard,
     parameters::{Network, NetworkUpgrade, testnet::RegtestParameters},
     sapling,
-    serialization::BytesInDisplayOrder as _,
+    serialization::{BytesInDisplayOrder as _, ZcashSerialize as _},
     transaction::{LockTime, Transaction, v7::V7Fields},
     transparent::{self, Address, OutPoint},
 };
@@ -19,6 +20,8 @@ use ztreamer_backend::{
     AddressUtxo, AddressUtxoOutput, BackendError, PqLock, StateBackend, TransparentAddress,
 };
 use ztreamer_embedded::InProcessBackend;
+use ztreamer_protocol::{proto, wire::compact_tx_streamer_server::CompactTxStreamer as _};
+use ztreamer_service::test_utils::EphemeralService;
 
 fn amount(zatoshis: i64) -> Amount<NonNegative> {
     Amount::try_from(zatoshis).expect("test amounts are valid")
@@ -186,7 +189,8 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
     let backend = InProcessBackend::new(read);
     assert!(backend.supports_pq_transparent());
 
-    // Transaction IDs in chain order and height filtering.
+    // Transaction IDs in chain order and height filtering, including an in-range spend of an
+    // output funded before the range start (tx_pq_spend spends block 2's tx_mixed in block 3).
     assert_eq!(
         backend.address_transaction_ids(pq_a, Height(0)..=Height(3)).await.unwrap(),
         vec![tx_mixed.hash(), tx_pq_spend.hash(), tx_pq_only.hash()]
@@ -195,6 +199,49 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
         backend.address_transaction_ids(pq_a, Height(2)..=Height(2)).await.unwrap(),
         vec![tx_mixed.hash()]
     );
+    assert_eq!(
+        backend.address_transaction_ids(pq_a, Height(3)..=Height(3)).await.unwrap(),
+        vec![tx_pq_spend.hash(), tx_pq_only.hash()]
+    );
+
+    // Both RPCs include the spend of block 2's output even though only block 3 is requested.
+    let ctx = EphemeralService::with_backend(&[], None, backend.clone()).await;
+    let expected_h3 = vec![
+        proto::RawTransaction { data: tx_pq_spend.zcash_serialize_to_vec().unwrap(), height: 3 },
+        proto::RawTransaction { data: tx_pq_only.zcash_serialize_to_vec().unwrap(), height: 3 },
+    ];
+    let range_filter = |start, end| proto::TransparentAddressBlockFilter {
+        address: pq_a.to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: start, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: end, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+    for mut stream in [
+        ctx.service
+            .get_taddress_transactions(tonic::Request::new(range_filter(3, 3)))
+            .await
+            .unwrap()
+            .into_inner(),
+        ctx.service
+            .get_taddress_txids(tonic::Request::new(range_filter(3, 3)))
+            .await
+            .unwrap()
+            .into_inner(),
+    ] {
+        let mut received = Vec::new();
+        while let Some(item) = stream.next().await {
+            received.push(item.unwrap());
+        }
+        assert_eq!(received, expected_h3);
+    }
+    for response in [
+        ctx.service.get_taddress_transactions(tonic::Request::new(range_filter(4, 10))).await,
+        ctx.service.get_taddress_txids(tonic::Request::new(range_filter(4, 10))).await,
+    ] {
+        assert_eq!(response.err().unwrap().code(), tonic::Code::Unavailable);
+    }
 
     // Balances: PQ-only and mixed legacy + PQ.
     assert_eq!(backend.address_balance(HashSet::from([pq_a])).await.unwrap(), amount(10_000));
@@ -258,12 +305,43 @@ async fn regtest_embedded_serves_pq_txids_balances_and_mixed_utxos_in_chain_orde
         expected_mixed_utxos
     );
 
-    // Unrecognized format-0 PQ schemes are not indexed by Zakura and must return Unimplemented.
+    // Unrecognized format-0 PQ schemes are not indexed by Zakura and must return Unimplemented,
+    // including on history RPCs whose range lies entirely above the chain tip.
     let unknown_scheme = TransparentAddress::pq(&network, PqLock::new(0, 2, [0xee; 32]).unwrap());
+    assert!(matches!(
+        backend.check_transparent_address(&unknown_scheme).unwrap_err(),
+        BackendError::Unimplemented(_)
+    ));
     assert!(matches!(
         backend.address_transaction_ids(unknown_scheme, Height(0)..=Height(3)).await.unwrap_err(),
         BackendError::Unimplemented(_)
     ));
+    let above_tip_unknown = proto::TransparentAddressBlockFilter {
+        address: unknown_scheme.to_string(),
+        range: Some(proto::BlockRange {
+            start: Some(proto::BlockId { height: 4, hash: Vec::new() }),
+            end: Some(proto::BlockId { height: 10, hash: Vec::new() }),
+            pool_types: Vec::new(),
+        }),
+    };
+    assert_eq!(
+        ctx.service
+            .get_taddress_transactions(tonic::Request::new(above_tip_unknown.clone()))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        ctx.service
+            .get_taddress_txids(tonic::Request::new(above_tip_unknown))
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
     assert!(matches!(
         backend.address_balance(HashSet::from([unknown_scheme])).await.unwrap_err(),
         BackendError::Unimplemented(_)

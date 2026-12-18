@@ -1,5 +1,7 @@
 //! Transparent address requests: transaction lookups, balances, and UTXOs.
 
+mod history;
+
 use std::collections::HashSet;
 
 use tokio::sync::mpsc;
@@ -25,6 +27,9 @@ impl CompactService {
         let endpoint = |endpoint: Option<proto::BlockId>| -> Result<Option<u32>, Status> {
             endpoint
                 .map(|block| {
+                    if address.is_pq() && !block.hash.is_empty() {
+                        return Err(Status::invalid_argument("PQ range endpoints must be heights"));
+                    }
                     u32::try_from(block.height)
                         .map_err(|_| Status::invalid_argument("block height exceeds u32"))
                 })
@@ -32,10 +37,10 @@ impl CompactService {
         };
         let raw_start = endpoint(range.start)?;
         let raw_end = endpoint(range.end)?;
-        if address.is_pq() && !self.backend.supports_pq_transparent() {
-            return Err(Status::unimplemented(
-                "post-quantum transparent addresses are not supported by this backend",
-            ));
+        if address.is_pq() {
+            let start =
+                raw_start.ok_or_else(|| Status::invalid_argument("range.start is required"))?;
+            return history::pq_history(self.backend.clone(), address, start, raw_end).await;
         }
         let tip = self.zakura_tip().await?;
         let mut start = raw_start.map_or(0, |height| height.min(tip));

@@ -48,6 +48,25 @@ impl StateBackend for RemoteBackend {
         self.pq_address_index
     }
 
+    async fn pq_history_tip(&self) -> Result<(block::Height, block::Hash), BackendError> {
+        let info = self.node.get_blockchain_info().await.map_err(NodeCallError)?;
+        // Zakura can substitute genesis if its TipPoolValues read fails.
+        if info.blocks().0 == 0 && self.node.get_block_count().await.map_err(NodeCallError)?.0 != 0
+        {
+            return Err(BackendError::Unavailable("cannot establish Zakura tip".into()));
+        }
+        Ok((info.blocks(), info.best_block_hash()))
+    }
+
+    async fn pq_indexed_hash(&self, height: block::Height) -> Result<block::Hash, BackendError> {
+        if !self.pq_address_index {
+            return Err(BackendError::Unimplemented("remote PQ index unavailable".into()));
+        }
+        // getblockhash checks both the height used to bound getaddresstxids and the
+        // best chain in the same Zakura state that serves its synchronous PQ index.
+        Ok(self.node.get_block_hash(height).await.map_err(NodeCallError)?.hash())
+    }
+
     async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
         Ok(Some(self.node.get_block_count().await.map_err(NodeCallError)?))
     }
@@ -175,13 +194,15 @@ impl StateBackend for RemoteBackend {
         if heights.end().0 == 0 {
             return Ok(Vec::new());
         }
-        // The node also changes a start above its tip to the tip. Thus read the tip first. The
-        // tip of the node does not decrease, so the node then keeps the start. A start of 0
-        // cannot be above the tip.
-        if heights.start().0 > 0
-            && *heights.start() > self.node.get_block_count().await.map_err(NodeCallError)?
-        {
-            return Ok(Vec::new());
+        // Zakura clamps both endpoints to getblockcount. Never accept a shortened PQ range.
+        if address.is_pq() || heights.start().0 > 0 {
+            let tip = self.node.get_block_count().await.map_err(NodeCallError)?;
+            if address.is_pq() && *heights.end() > tip {
+                return Err(BackendError::Unavailable("PQ history exceeds Zakura tip".into()));
+            }
+            if *heights.start() > tip {
+                return Ok(Vec::new());
+            }
         }
         let request = GetAddressTxIdsRequest::new(
             vec![address.to_string()],

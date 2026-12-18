@@ -145,6 +145,14 @@ ztreamerd implements all `lightwallet-protocol` methods, with these differences:
 
 In the embedded mode, ztreamerd serves 24 of the 27 JSON-RPC requests of Zaino direct mode. It does not serve `getblockdeltas`, `getspentinfo` and `gettxoutsetinfo`.
 
+### PQ address history
+
+`pqTransparentSupport` requires a Zakura transparent index with Bonsai support. It is independent of `--pq-compact-support`. Both `GetTaddressTransactions` and `GetTaddressTxids` require a start height for PQ addresses. The end is inclusive. An omitted or zero end selects the node's best tip once. A start above that default gives an empty range. A reversed explicit range is invalid, and an unavailable end fails the request.
+
+Zakura indexes receipts and spends with the finalized blocks and merges the best non-finalized chain's changes on reads. A spend can match even when its funding transaction predates the range. ztreamerd pins the end hash, reads transactions directly from the same node, and checks coverage at the end of the stream, even for zero matches. If the tip changes during a read, it checks the pinned end and retries that read at the original bounds. Wait for final `OK` before using any rows for discovery. Balances and UTXOs describe live mined state, not a snapshot at the history end.
+
+Use one trusted Zakura node for `--remote-rpc`. Its `getaddresstxids` returns IDs without an independent index height or snapshot token. Coverage relies on Zakura's synchronous index and a stable node identity. Tip checks cannot detect a proxy mixing nodes, a silently incomplete third-party index, or an administrative rollback and restoration of the identical tip between checks.
+
 ## Benchmarks
 
 ### Historical indexing

@@ -45,7 +45,8 @@
 //! | `transaction` | `getrawtransaction <txid> 1` |
 //! | `tree_state` | `z_gettreestate <hash>` |
 //! | `sapling_subtrees`, `orchard_subtrees`, `ironwood_subtrees` | `z_getsubtreesbyindex` |
-//! | `address_transaction_ids` | `getblockcount` when the start is above 0, then `getaddresstxids` |
+//! | `pq_history_tip`, `pq_indexed_hash` | `getblockchaininfo`, `getblockhash` |
+//! | `address_transaction_ids` | `getblockcount` for PQ or a nonzero start, then `getaddresstxids` |
 //! | `address_balance`, `address_utxos` | `getaddressbalance`, `getaddressutxos` |
 //! | `mempool_transactions` | `getrawmempool`, then `getrawtransaction <txid> 1` |
 //! | `submit_transaction` | `sendrawtransaction` |

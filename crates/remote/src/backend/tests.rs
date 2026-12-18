@@ -614,6 +614,13 @@ async fn indexed_regtest_serves_mixed_legacy_and_pq_transparent_queries() {
 
     let backend = connect_backend(&mock, network).await;
     assert!(backend.supports_pq_transparent());
+    for start in [0, 4, 6] {
+        assert!(matches!(
+            backend.address_transaction_ids(pq, block::Height(start)..=block::Height(6)).await,
+            Err(BackendError::Unavailable(_))
+        ));
+    }
+    assert!(!mock.seen().iter().any(|call| call.body["method"] == "getaddresstxids"));
     assert_eq!(
         backend.address_transaction_ids(pq, block::Height(1)..=block::Height(5)).await.unwrap(),
         [txid]

@@ -105,15 +105,44 @@ pub trait StateBackend: Send + Sync + 'static {
     /// # Implementation guide
     ///
     /// Returning `true` obligates the backend to:
-    /// - accept [`TransparentAddress::Pq`] in [`Self::address_transaction_ids`],
+    /// - index at least format 0, scheme 1 (Bonsai) for [`Self::address_transaction_ids`],
     ///   [`Self::address_balance`], and [`Self::address_utxos`];
+    /// - implement [`Self::pq_history_tip`] and [`Self::pq_indexed_hash`];
     /// - return PQ UTXOs with [`crate::AddressUtxoOutput::Pq`] and outpoint indices in the
     ///   shared transparent space (`0..n` legacy, `n + j` PQ).
     fn supports_pq_transparent(&self) -> bool {
         false
     }
 
+    /// Checks scheme support even when the history range is empty. Override for indexes
+    /// supporting schemes beyond Bonsai.
+    fn check_transparent_address(&self, address: &TransparentAddress) -> Result<(), BackendError> {
+        if let Some(lock) = address.pq_lock()
+            && (!self.supports_pq_transparent() || (lock.format, lock.scheme) != (0, 1))
+        {
+            return Err(BackendError::Unimplemented("PQ address is not indexed".into()));
+        }
+        Ok(())
+    }
+
+    /// Best chain tip (height and hash from one read), never a lagging index tip.
+    /// Used to select a default end and detect changes across individual history reads.
+    async fn pq_history_tip(&self) -> Result<(block::Height, block::Hash), BackendError> {
+        Err(BackendError::Unavailable("cannot establish PQ history tip".into()))
+    }
+
+    /// Best-chain hash at `height` if the PQ index covers the chain through that block.
+    ///
+    /// A synchronous index committed with the chain can use its best-chain hash directly.
+    /// A separate index must also check continuity and agreement with that chain. Fail on
+    /// gaps, lag, or unknown coverage, including when there are no matching transactions.
+    async fn pq_indexed_hash(&self, _height: block::Height) -> Result<block::Hash, BackendError> {
+        Err(BackendError::Unavailable("cannot establish PQ index coverage".into()))
+    }
+
     /// Ids of the transactions that touch `address` within the height range, in chain order.
+    /// For PQ, return all receipts and spends (including spends of pre-range outputs) from
+    /// one best-chain read. Fail if the index cannot cover the exact inclusive range.
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,

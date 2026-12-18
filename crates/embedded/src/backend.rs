@@ -258,6 +258,26 @@ impl StateBackend for InProcessBackend {
         self.pq_transparent
     }
 
+    async fn pq_history_tip(&self) -> Result<(block::Height, block::Hash), BackendError> {
+        self.tip().await?.ok_or_else(|| BackendError::Unavailable("Zakura chain is empty".into()))
+    }
+
+    async fn pq_indexed_hash(&self, height: block::Height) -> Result<block::Hash, BackendError> {
+        if !self.pq_transparent {
+            return Err(pq::pq_unimplemented());
+        }
+        // Zakura writes the PQ index with each finalized block and includes the best
+        // non-finalized chain's PQ changes in TransactionIdsByPqKeys.
+        match self.read(ReadRequest::BestChainBlockHash(height)).await? {
+            ReadResponse::BlockHash(Some(hash)) => Ok(hash),
+            ReadResponse::BlockHash(None) => Err(BackendError::Unavailable(format!(
+                "PQ history unavailable at height {}",
+                height.0
+            ))),
+            _ => Err(unexpected("block hash")),
+        }
+    }
+
     async fn address_transaction_ids(
         &self,
         address: TransparentAddress,
@@ -275,10 +295,11 @@ impl StateBackend for InProcessBackend {
                 }
             }
             TransparentAddress::Pq { lock, .. } => {
-                if !self.supports_pq_transparent() {
-                    return Err(pq::pq_unimplemented());
-                }
+                self.check_transparent_address(&address)?;
                 let lock = pq::to_zakura_lock(lock)?;
+                if *heights.end() > self.pq_history_tip().await?.0 {
+                    return Err(BackendError::Unavailable("PQ history exceeds Zakura tip".into()));
+                }
                 let request = ReadRequest::TransactionIdsByPqKeys {
                     keys: HashSet::from([lock]),
                     height_range: heights,
