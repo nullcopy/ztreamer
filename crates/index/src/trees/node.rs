@@ -30,7 +30,8 @@ pub(crate) trait TreeNode: Hashable + Clone + Send + Sync {
     /// The 32 bytes of the node.
     fn to_bytes(&self) -> [u8; 32];
 
-    /// The `zcashd` RPC encoding of the tree that `frontier` gives.
+    /// The `zcashd` RPC encoding of the tree that `frontier` gives. Must remain byte-identical to
+    /// [`RawLowFrontier::rpc_bytes`](super::RawLowFrontier::rpc_bytes).
     fn rpc_bytes(frontier: Frontier<Self, DEPTH>) -> Vec<u8>;
 
     /// `node` as the root of a subtree of `pool`.

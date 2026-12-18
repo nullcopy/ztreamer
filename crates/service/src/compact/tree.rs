@@ -434,9 +434,9 @@ fn format_tree_state(
         height: u64::from(meta.height),
         hash: meta.hash.to_string(),
         time: meta.time,
-        sapling_tree: hex::encode(frontiers.sapling),
-        orchard_tree: hex::encode(frontiers.orchard),
-        ironwood_tree: hex::encode(frontiers.ironwood),
+        sapling_tree: const_hex::encode(frontiers.sapling),
+        orchard_tree: const_hex::encode(frontiers.orchard),
+        ironwood_tree: const_hex::encode(frontiers.ironwood),
     }
 }
 

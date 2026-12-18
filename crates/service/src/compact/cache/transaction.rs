@@ -20,15 +20,17 @@ use ztreamer_sync::head::ServingSnapshot;
 use super::{SingleFlight, finalized_height};
 use crate::metrics::CacheMetrics;
 
-/// Realistic per-entry overhead estimate (32-byte key + hash bucket + LRU node pointers + Arc
-/// header + [`CachedTransaction`] fields) for byte accounting.
+/// Per-entry overhead estimate (32-byte key + hash bucket + LRU node pointers + `Arc` header +
+/// [`CachedTransaction`] fields) for logical byte accounting.
 const ENTRY_OVERHEAD_BYTES: usize = 256;
 
 /// Byte-budgeted LRU cache of finalized consensus-serialized mined transactions with
 /// snapshot-scoped single-flight miss coalescing.
 ///
 /// Cache hits return directly from RAM without acquiring miss admission (matching the tree-state
-/// cache policy); distinct concurrent misses are bounded by [`SingleFlight`].
+/// cache policy); distinct concurrent misses are bounded by [`SingleFlight`]. Backed by
+/// [`LruCache`] for O(1) eviction under large multi-victim inserts and hashbrown's randomly-seeded
+/// default hasher against txid-grinding collisions.
 #[derive(Debug)]
 pub(crate) struct TransactionCache {
     max_bytes: usize,
@@ -308,6 +310,7 @@ type TxFlightValue = Result<Option<(Arc<[u8]>, u32)>, Status>;
 
 #[derive(Debug)]
 struct TxLru {
+    /// Randomly-seeded `hashbrown` default hasher (`foldhash`) with O(1) `pop_lru`.
     map: LruCache<transaction::Hash, Arc<CachedTransaction>>,
     bytes: usize,
 }

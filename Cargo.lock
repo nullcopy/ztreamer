@@ -5303,6 +5303,7 @@ name = "ztreamer-service"
 version = "0.4.4"
 dependencies = [
  "clap",
+ "const-hex",
  "criterion",
  "futures-util",
  "hex",

@@ -8,15 +8,13 @@ use std::{
     collections::HashMap,
     future::Future,
     hash::Hash,
-    num::NonZeroUsize,
     sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use lru::LruCache;
 use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError, watch};
 use zakura_chain::block as zblock;
 use ztreamer_index::index::SEAL_DEPTH;
@@ -98,53 +96,126 @@ impl CacheConfig {
     }
 }
 
-/// Bounded `height -> block::Hash` lookup table for finalized heights, invalidated monotonically
-/// whenever `deep_reorg_epoch` advances.
+/// Bounded approximate-LRU `height -> block::Hash` lookup table for finalized heights,
+/// invalidated monotonically whenever `deep_reorg_epoch` advances.
+///
+/// Shared hits record recency with relaxed atomic ticks under the read lock; eviction scans the
+/// bounded table (4,096 entries by default) under the write lock.
 #[derive(Debug)]
 pub(crate) struct FinalizedHeights {
-    deep_reorg_epoch: u64,
-    heights: Option<LruCache<u32, zblock::Hash>>,
+    max_entries: usize,
+    next_tick: AtomicU64,
+    inner: RwLock<FinalizedHeightsInner>,
 }
 
 impl FinalizedHeights {
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { deep_reorg_epoch: 0, heights: NonZeroUsize::new(capacity).map(LruCache::new) }
+        Self {
+            max_entries: capacity,
+            next_tick: AtomicU64::new(0),
+            inner: RwLock::new(FinalizedHeightsInner {
+                deep_reorg_epoch: 0,
+                heights: HashMap::new(),
+            }),
+        }
     }
 
-    pub(crate) fn get(&mut self, height: u32, snapshot: &ServingSnapshot) -> Option<zblock::Hash> {
-        if !snapshot.ready || finalized_height(snapshot).is_none_or(|finalized| height > finalized)
+    pub(crate) fn get(&self, height: u32, snapshot: &ServingSnapshot) -> Option<zblock::Hash> {
+        if self.max_entries == 0
+            || !snapshot.ready
+            || finalized_height(snapshot).is_none_or(|finalized| height > finalized)
         {
             return None;
         }
-        let heights = self.heights.as_mut()?;
-        if snapshot.deep_reorg_epoch < self.deep_reorg_epoch {
-            return None;
-        }
-        if snapshot.deep_reorg_epoch > self.deep_reorg_epoch {
-            heights.clear();
-            self.deep_reorg_epoch = snapshot.deep_reorg_epoch;
-            return None;
-        }
-        heights.get(&height).copied()
-    }
-
-    pub(crate) fn insert(&mut self, height: u32, hash: zblock::Hash, snapshot: &ServingSnapshot) {
-        if !snapshot.ready || finalized_height(snapshot).is_none_or(|finalized| height > finalized)
-        {
-            return;
-        }
-        let Some(heights) = self.heights.as_mut() else {
-            return;
+        let needs_clear = {
+            let inner = self.read();
+            if snapshot.deep_reorg_epoch == inner.deep_reorg_epoch {
+                let entry = inner.heights.get(&height)?;
+                entry.last_used.fetch_max(self.next_tick(), Ordering::Relaxed);
+                return Some(entry.hash);
+            }
+            snapshot.deep_reorg_epoch > inner.deep_reorg_epoch
         };
-        if snapshot.deep_reorg_epoch < self.deep_reorg_epoch {
+        if needs_clear {
+            let mut inner = self.write();
+            if snapshot.deep_reorg_epoch > inner.deep_reorg_epoch {
+                inner.heights.clear();
+                inner.deep_reorg_epoch = snapshot.deep_reorg_epoch;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(&self, height: u32, hash: zblock::Hash, snapshot: &ServingSnapshot) {
+        if self.max_entries == 0
+            || !snapshot.ready
+            || finalized_height(snapshot).is_none_or(|finalized| height > finalized)
+        {
             return;
         }
-        if snapshot.deep_reorg_epoch > self.deep_reorg_epoch {
-            heights.clear();
-            self.deep_reorg_epoch = snapshot.deep_reorg_epoch;
+        {
+            let inner = self.read();
+            if snapshot.deep_reorg_epoch < inner.deep_reorg_epoch {
+                return;
+            }
+            if snapshot.deep_reorg_epoch == inner.deep_reorg_epoch
+                && let Some(entry) = inner.heights.get(&height)
+                && entry.hash == hash
+            {
+                entry.last_used.fetch_max(self.next_tick(), Ordering::Relaxed);
+                return;
+            }
         }
-        heights.put(height, hash);
+        let mut inner = self.write();
+        if snapshot.deep_reorg_epoch < inner.deep_reorg_epoch {
+            return;
+        }
+        if snapshot.deep_reorg_epoch > inner.deep_reorg_epoch {
+            inner.heights.clear();
+            inner.deep_reorg_epoch = snapshot.deep_reorg_epoch;
+        }
+        let tick = self.next_tick();
+        if let Some(existing) = inner.heights.get_mut(&height) {
+            existing.hash = hash;
+            existing.last_used.store(tick, Ordering::Relaxed);
+            return;
+        }
+        if inner.heights.len() >= self.max_entries
+            && let Some(oldest) = inner
+                .heights
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(&h, _)| h)
+        {
+            inner.heights.remove(&oldest);
+        }
+        inner.heights.insert(height, FinalizedEntry { hash, last_used: AtomicU64::new(tick) });
     }
+
+    fn next_tick(&self) -> u64 {
+        self.next_tick.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn read(&self) -> RwLockReadGuard<'_, FinalizedHeightsInner> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write(&self) -> RwLockWriteGuard<'_, FinalizedHeightsInner> {
+        self.inner.write().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+struct FinalizedHeightsInner {
+    deep_reorg_epoch: u64,
+    /// Uses standard randomly-seeded `RandomState` against client-selected key collisions.
+    heights: HashMap<u32, FinalizedEntry>,
+}
+
+#[derive(Debug)]
+struct FinalizedEntry {
+    hash: zblock::Hash,
+    last_used: AtomicU64,
 }
 
 /// Cancel-safe single-flight coalescer keyed by `K`.

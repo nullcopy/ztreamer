@@ -17,7 +17,9 @@ use ztreamer_snapshot::pool::{Pool, SubtreeRoot};
 use super::{
     BlockId, IndexError, IndexSnapshot, TreeError, TreeRows, tables::Tables, tree_tables::pool_size,
 };
-use crate::trees::{DEPTH, LowFrontier, PoolLeaves, STORED_FROM, TreeExtension, TreeNode, climb};
+use crate::trees::{
+    ChunkRows, DEPTH, LowFrontier, PoolLeaves, STORED_FROM, TreeExtension, TreeNode, climb, par_map,
+};
 
 pub(crate) type OrchardNode = orchard::tree::Node;
 
@@ -138,9 +140,11 @@ impl TreeRun {
         Ok(())
     }
 
-    /// Hashes the chunks of each pool on up to `threads` threads, then the complete nodes above
-    /// them. Fails with [`TreeError::Commitment`] at the block of a commitment that is not a leaf
-    /// of its pool. A run needs at least one block.
+    /// Hashes the chunks of all active pools concurrently on up to `threads` threads, then the
+    /// complete nodes above them. Fails with [`TreeError::Commitment`] at the block of a
+    /// commitment that is not a leaf of its pool. All pool chunks run to completion before errors
+    /// are checked in Sapling, Orchard, Ironwood order so reported failures remain deterministic.
+    /// A run needs at least one block.
     pub fn hash(self, threads: usize) -> Result<TreeRows, TreeError> {
         let end = self.end.expect("a run has at least one block");
         let extension = TreeExtension {
@@ -148,14 +152,49 @@ impl TreeRun {
             end_height: end.height,
             commitments: self.sizes.checked_sub(self.start_sizes).map_or(0, TreeSizes::total),
         };
-        Ok(TreeRows {
-            base: self.base,
-            end,
-            extension,
-            sapling: self.sapling.hash(Pool::Sapling, threads)?,
-            orchard: self.orchard.hash(Pool::Orchard, threads)?,
-            ironwood: self.ironwood.hash(Pool::Ironwood, threads)?,
-        })
+        let (sapling_n, orchard_n, ironwood_n) = (
+            self.sapling.leaves.chunk_count(),
+            self.orchard.leaves.chunk_count(),
+            self.ironwood.leaves.chunk_count(),
+        );
+        let orchard_offset = sapling_n;
+        let ironwood_offset = sapling_n + orchard_n;
+        let total = ironwood_offset + ironwood_n;
+
+        let parts = par_map(total, threads, |index| {
+            if index < orchard_offset {
+                PoolChunk::Sapling(self.sapling.hash_chunk(index))
+            } else if index < ironwood_offset {
+                PoolChunk::Orchard(self.orchard.hash_chunk(index - orchard_offset))
+            } else {
+                PoolChunk::Ironwood(self.ironwood.hash_chunk(index - ironwood_offset))
+            }
+        });
+
+        let mut parts = parts.into_iter();
+        let sapling = self.sapling.finish(
+            Pool::Sapling,
+            parts.by_ref().take(sapling_n).map(|part| match part {
+                PoolChunk::Sapling(rows) => rows,
+                _ => unreachable!("sapling chunk index"),
+            }),
+        )?;
+        let orchard = self.orchard.finish(
+            Pool::Orchard,
+            parts.by_ref().take(orchard_n).map(|part| match part {
+                PoolChunk::Orchard(rows) => rows,
+                _ => unreachable!("orchard chunk index"),
+            }),
+        )?;
+        let ironwood = self.ironwood.finish(
+            Pool::Ironwood,
+            parts.map(|part| match part {
+                PoolChunk::Ironwood(rows) => rows,
+                _ => unreachable!("ironwood chunk index"),
+            }),
+        )?;
+
+        Ok(TreeRows { base: self.base, end, extension, sapling, orchard, ironwood })
     }
 }
 
@@ -182,15 +221,37 @@ impl<H: TreeNode> PoolRun<H> {
         Self { start, leaves: PoolLeaves::new(u64::from(size)) }
     }
 
-    /// Hashes the chunks of the run from its start, then the complete nodes above them.
-    fn hash(self, pool: Pool, threads: usize) -> Result<PoolHashed<H>, TreeError> {
+    /// Hashes the `offset`-th touched chunk of this pool.
+    fn hash_chunk(&self, offset: usize) -> Result<ChunkRows<H>, u64> {
+        self.leaves.hash_chunk_at(offset, self.start.low.as_ref())
+    }
+
+    /// Combines the hashed chunks of the run, then climbs the complete nodes above them.
+    fn finish(
+        self,
+        pool: Pool,
+        parts: impl Iterator<Item = Result<ChunkRows<H>, u64>>,
+    ) -> Result<PoolHashed<H>, TreeError> {
         let Self { start, leaves } = self;
-        let rows = leaves.hash(start.low.clone(), threads).map_err(|position| {
-            TreeError::Commitment { pool: pool.as_str(), height: leaves.height_of(position) }
-        })?;
+        let mut rows = ChunkRows::default();
+        for part in parts {
+            let part = part.map_err(|position| TreeError::Commitment {
+                pool: pool.as_str(),
+                height: leaves.height_of(position),
+            })?;
+            rows.lows.extend(part.lows);
+            rows.roots.extend(part.roots);
+        }
         let nodes = climb(rows.roots, &start.left).ok_or(TreeError::Row { pool: pool.as_str() })?;
         Ok(PoolHashed { lows: rows.lows, nodes, ends: leaves.into_ends(), start })
     }
+}
+
+/// Result of hashing one chunk of one shielded pool in a shared [`par_map`] dispatch.
+enum PoolChunk {
+    Sapling(Result<ChunkRows<SaplingNode>, u64>),
+    Orchard(Result<ChunkRows<OrchardNode>, u64>),
+    Ironwood(Result<ChunkRows<OrchardNode>, u64>),
 }
 
 /// What hashing one pool of a run gives, and what [`TreeRows`] needs to read frontiers from it.

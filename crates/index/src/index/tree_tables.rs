@@ -34,11 +34,26 @@ impl TreeNodes {
         level: u8,
         index: u64,
     ) -> Result<Option<H>, IndexError> {
+        let Some(bytes) = self.get_bytes(txn, pool, level, index)? else {
+            return Ok(None);
+        };
+        Ok(Some(H::from_bytes(*bytes).ok_or(TreeError::Row { pool: pool.as_str() })?))
+    }
+
+    /// The raw 32-byte node of `pool` at `level` and `index`, if it is stored.
+    pub(crate) fn get_bytes<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        pool: Pool,
+        level: u8,
+        index: u64,
+    ) -> Result<Option<&'txn [u8; 32]>, IndexError> {
         let Some(bytes) = self.0.get(txn, &node_key(pool, level, index))? else {
             return Ok(None);
         };
-        let node = bytes.try_into().ok().and_then(H::from_bytes);
-        Ok(Some(node.ok_or(TreeError::Row { pool: pool.as_str() })?))
+        let node: &[u8; 32] =
+            bytes.try_into().map_err(|_| TreeError::Row { pool: pool.as_str() })?;
+        Ok(Some(node))
     }
 
     pub(crate) fn put<H: TreeNode>(
@@ -70,6 +85,29 @@ impl TreeNodes {
     pub(crate) fn is_empty(&self, txn: &RoTxn<'_>) -> Result<bool, IndexError> {
         Ok(self.0.is_empty(txn)?)
     }
+
+    #[cfg(test)]
+    pub(crate) fn put_raw(
+        &self,
+        txn: &mut RwTxn<'_>,
+        pool: Pool,
+        level: u8,
+        index: u64,
+        bytes: &[u8],
+    ) -> Result<(), IndexError> {
+        Ok(self.0.put(txn, &node_key(pool, level, index), bytes)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_raw(
+        &self,
+        txn: &mut RwTxn<'_>,
+        pool: Pool,
+        level: u8,
+        index: u64,
+    ) -> Result<bool, IndexError> {
+        Ok(self.0.delete(txn, &node_key(pool, level, index))?)
+    }
 }
 
 /// The low frontier of each pool at the end of each block that adds commitments to it.
@@ -89,18 +127,32 @@ impl TreeLows {
         pool: Pool,
         height: u32,
     ) -> Result<Option<(u32, LowFrontier<H>)>, IndexError> {
+        let Some((row_height, bytes)) = self.raw_at_or_below(txn, pool, height)? else {
+            return Ok(None);
+        };
+        let low = LowFrontier::decode(bytes).ok_or(TreeError::Row { pool: pool.as_str() })?;
+        Ok(Some((row_height, low)))
+    }
+
+    /// The raw row bytes of `pool` at the highest height at or below `height`, with that height.
+    pub(crate) fn raw_at_or_below<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        pool: Pool,
+        height: u32,
+    ) -> Result<Option<(u32, &'txn [u8])>, IndexError> {
         let (from, to) = (low_key(pool, 0), low_key(pool, height));
         let mut rows =
             self.0.rev_range(txn, &(Bound::Included(&from[..]), Bound::Included(&to[..])))?;
         let Some((key, bytes)) = rows.next().transpose()? else {
             return Ok(None);
         };
-        let row = key
+        let row_height = key
             .get(1..)
             .and_then(|height| height.try_into().ok())
             .map(u32::from_be_bytes)
-            .zip(LowFrontier::decode(bytes));
-        Ok(Some(row.ok_or(TreeError::Row { pool: pool.as_str() })?))
+            .ok_or(TreeError::Row { pool: pool.as_str() })?;
+        Ok(Some((row_height, bytes)))
     }
 
     pub(crate) fn put<H: TreeNode>(
@@ -127,6 +179,17 @@ impl TreeLows {
 
     pub(crate) fn is_empty(&self, txn: &RoTxn<'_>) -> Result<bool, IndexError> {
         Ok(self.0.is_empty(txn)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_raw(
+        &self,
+        txn: &mut RwTxn<'_>,
+        pool: Pool,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<(), IndexError> {
+        Ok(self.0.put(txn, &low_key(pool, height), bytes)?)
     }
 }
 
