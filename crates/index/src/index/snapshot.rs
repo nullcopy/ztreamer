@@ -10,11 +10,13 @@ use zakura_chain::{block, orchard};
 use super::{
     IndexError, IndexState, RANGE_SIZE, TreeError,
     range_meta::RangeMeta,
-    tables::{Tables, range_start},
+    tables::{SealedRange, Tables, range_start},
     tree_tables::pool_size,
 };
 use crate::trees::{LowFrontier, TreeNode};
-use ztreamer_chain::codec::{CompactBlockRecord, StoredBlock, TreeSizes, decode_range_record};
+use ztreamer_chain::codec::{
+    CompactBlockRecord, EncodedBlockRef, StoredBlock, TreeSizes, decode_range_record,
+};
 use ztreamer_snapshot::{manifest_entry::Frontiers, pool::Pool};
 
 /// The reads of an [`Index`](super::Index) in one LMDB read transaction. All reads of one
@@ -92,6 +94,42 @@ impl<'index> IndexSnapshot<'index> {
         end: u32,
         mut emit: impl FnMut(T) -> bool,
     ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, |sealed, height| {
+            let block = match sealed {
+                Some(range) => range.read(height)?,
+                None => self.tables.read(&self.txn, self.state, height)?,
+            };
+            Ok(emit(block))
+        })
+    }
+
+    /// Reads the encoded blocks from `start` to `end`, both included, passing each borrowed record
+    /// into `visit` without copying its protobuf payload. `end` below `start` reads in descending
+    /// order.
+    ///
+    /// Returning `Err(error)` from `visit` stops immediately and propagates `error`.
+    pub fn read_encoded_blocks(
+        &self,
+        start: u32,
+        end: u32,
+        mut visit: impl FnMut(EncodedBlockRef<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.walk_blocks(start, end, |sealed, height| {
+            let block = match sealed {
+                Some(range) => range.read_ref(height)?,
+                None => self.tables.read_ref(&self.txn, self.state, height)?,
+            };
+            visit(block)?;
+            Ok(true)
+        })
+    }
+
+    fn walk_blocks(
+        &self,
+        start: u32,
+        end: u32,
+        mut on_block: impl FnMut(Option<&SealedRange<'_>>, u32) -> Result<bool, IndexError>,
+    ) -> Result<(), IndexError> {
         let state = self.state;
         let tip = state.durable_tip.ok_or(IndexError::Coverage { height: start })?;
         if start > tip.height {
@@ -113,7 +151,7 @@ impl<'index> IndexSnapshot<'index> {
                 let chunk_end =
                     if ascending { end.min(range.end()) } else { end.max(range.start()) };
                 loop {
-                    if !emit(range.read(height)?) {
+                    if !on_block(Some(&range), height)? {
                         return Ok(());
                     }
                     if height == chunk_end {
@@ -121,7 +159,7 @@ impl<'index> IndexSnapshot<'index> {
                     }
                     height = if ascending { height + 1 } else { height - 1 };
                 }
-            } else if !emit(self.tables.read(&self.txn, state, height)?) {
+            } else if !on_block(None, height)? {
                 return Ok(());
             }
 

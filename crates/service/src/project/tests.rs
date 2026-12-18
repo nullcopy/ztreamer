@@ -7,12 +7,13 @@ use zakura_chain::{
 };
 use zakura_test::vectors::{BLOCK_MAINNET_949496_BYTES, BLOCK_TESTNET_1842421_BYTES};
 use ztreamer_chain::{
-    codec::{CompactBlockRecord, TreeSizes},
+    codec::{CodecError, CompactBlockRecord, TreeSizes},
     epk_shift,
     parser::parse_block,
     test_utils::mixed_records,
     types::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction, RawIndexBlock},
 };
+use ztreamer_protocol::EncodedCompactBlock;
 
 #[test]
 fn validates_pools_and_projects_full_and_nullifier_blocks() {
@@ -158,7 +159,8 @@ fn encoded_projection_gives_the_bytes_of_the_decoded_projection() {
             let pools = PoolSelection::from_mempool_request(&requested, false).unwrap();
             for nullifiers in [false, true] {
                 let expected = project_block(record.to_proto(), pools, nullifiers).encode_to_vec();
-                let projected = pools.project_encoded_block(&encoded, nullifiers).unwrap();
+                let projected =
+                    WireProjector::new(pools, nullifiers).project_block(&encoded).unwrap();
                 assert_eq!(projected.to_bytes(), expected, "{requested:?} {nullifiers}");
             }
         }
@@ -169,8 +171,171 @@ fn encoded_projection_gives_the_bytes_of_the_decoded_projection() {
 fn encoded_projection_refuses_a_truncated_block() {
     let encoded = every_pool_record().to_proto().encode_to_vec();
     let truncated = EncodedCompactBlock::from_encoded(encoded[..encoded.len() - 1].to_vec().into());
-    let error = all_pools().project_encoded_block(&truncated, true).unwrap_err();
+    let mut projector = WireProjector::new(all_pools(), true);
+    let error = projector.project_block(&truncated).unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
+
+    let mut out = vec![0xde, 0xad];
+    let err = projector.project_into(&encoded[..encoded.len() - 1], &mut out).unwrap_err();
+    assert!(matches!(err, CodecError::Truncated | CodecError::InvalidRecord));
+    assert_eq!(out, [0xde, 0xad], "failed projection must leave output buffer unchanged");
+}
+
+#[test]
+fn project_encoded_block_into_reuses_scratch_and_matches_decoded_projection() {
+    let mut records = mixed_records(20);
+    records.push(every_pool_record());
+    // Add single-pool and spend-only records to exercise passthrough and zero-alloc nullifiers.
+    let mut sapling_spend_only = every_pool_record();
+    sapling_spend_only.transactions[0].sapling_outputs.clear();
+    sapling_spend_only.transactions[0].orchard_actions.clear();
+    sapling_spend_only.transactions[0].ironwood_actions.clear();
+    sapling_spend_only.end_tree_sizes = TreeSizes::default();
+    records.push(sapling_spend_only);
+
+    let mut orchard_only = every_pool_record();
+    orchard_only.transactions[0].sapling_spends.clear();
+    orchard_only.transactions[0].sapling_outputs.clear();
+    orchard_only.transactions[0].ironwood_actions.clear();
+    records.push(orchard_only);
+
+    let mut empty_zero_trees = every_pool_record();
+    empty_zero_trees.transactions.clear();
+    empty_zero_trees.end_tree_sizes = TreeSizes::default();
+    records.push(empty_zero_trees);
+
+    let pool_types = [
+        proto::PoolType::Sapling as i32,
+        proto::PoolType::Orchard as i32,
+        proto::PoolType::Ironwood as i32,
+    ];
+    let mut slab = Vec::new();
+    for subset in 0..8 {
+        let requested: Vec<_> =
+            (0..3).filter(|bit| subset & (1 << bit) != 0).map(|bit| pool_types[bit]).collect();
+        let pools = PoolSelection::from_mempool_request(&requested, false).unwrap();
+        for nullifiers in [false, true] {
+            let mut projector = WireProjector::new(pools, nullifiers);
+            slab.clear();
+            let mut ranges = Vec::with_capacity(records.len());
+            for record in &records {
+                let raw = record.to_proto().encode_to_vec();
+                let start = slab.len();
+                projector.project_into(&raw, &mut slab).unwrap();
+                ranges.push(start..slab.len());
+            }
+            for (record, range) in records.iter().zip(ranges) {
+                let expected = project_block(record.to_proto(), pools, nullifiers).encode_to_vec();
+                assert_eq!(&slab[range], expected.as_slice(), "{requested:?} {nullifiers}");
+            }
+        }
+    }
+}
+
+#[test]
+fn encoded_projection_passthrough_fast_path_preserves_wire_semantics() {
+    let mut out = Vec::new();
+
+    // Empty block with zero trees is a passthrough for both full and nullifier projections.
+    let mut empty_zero = every_pool_record();
+    empty_zero.transactions.clear();
+    empty_zero.end_tree_sizes = TreeSizes::default();
+    let empty_raw = empty_zero.to_proto().encode_to_vec();
+    let orchard =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Orchard as i32], false).unwrap();
+    for nullifiers in [false, true] {
+        let mut projector = WireProjector::new(orchard, nullifiers);
+        out.clear();
+        assert!(projector.project_fields(&empty_raw, &mut out).unwrap());
+        assert!(out.is_empty());
+        let encoded = EncodedCompactBlock::from_encoded(empty_raw.clone().into());
+        let projected = projector.project_block(&encoded).unwrap();
+        assert_eq!(projected.to_bytes().as_ptr(), encoded.to_bytes().as_ptr());
+    }
+
+    // Orchard-only block is a passthrough under [Orchard] without nullifiers, and not under [Sapling].
+    let mut orchard_block = every_pool_record();
+    orchard_block.transactions[0].sapling_spends.clear();
+    orchard_block.transactions[0].sapling_outputs.clear();
+    orchard_block.transactions[0].ironwood_actions.clear();
+    let orchard_raw = orchard_block.to_proto().encode_to_vec();
+    out.clear();
+    assert!(WireProjector::new(orchard, false).project_fields(&orchard_raw, &mut out).unwrap());
+    assert!(out.is_empty());
+
+    let sapling =
+        PoolSelection::from_mempool_request(&[proto::PoolType::Sapling as i32], false).unwrap();
+    out.clear();
+    assert!(!WireProjector::new(sapling, false).project_fields(&orchard_raw, &mut out).unwrap());
+    assert_eq!(out, project_block(orchard_block.to_proto(), sapling, false).encode_to_vec());
+
+    // Sapling spend-only block with empty chain_metadata is passthrough even for nullifiers.
+    let mut spend_only = every_pool_record();
+    spend_only.transactions[0].sapling_outputs.clear();
+    spend_only.transactions[0].orchard_actions.clear();
+    spend_only.transactions[0].ironwood_actions.clear();
+    spend_only.end_tree_sizes = TreeSizes::default();
+    let spend_raw = spend_only.to_proto().encode_to_vec();
+    out.clear();
+    assert!(WireProjector::new(sapling, true).project_fields(&spend_raw, &mut out).unwrap());
+    assert!(out.is_empty());
+
+    // A block containing an unshielded CompactTx is NOT passthrough when `!nullifiers` (it must be dropped).
+    let unshielded = proto::CompactBlock {
+        height: 9,
+        vtx: vec![proto::CompactTx { index: 1, txid: vec![0xaa; 32], ..Default::default() }],
+        chain_metadata: Some(proto::ChainMetadata::default()),
+        ..Default::default()
+    };
+    let unshielded_raw = unshielded.encode_to_vec();
+    out.clear();
+    assert!(
+        !WireProjector::new(all_pools(), false).project_fields(&unshielded_raw, &mut out).unwrap()
+    );
+    assert_eq!(out, project_block(unshielded.clone(), all_pools(), false).encode_to_vec());
+    out.clear();
+    assert!(
+        WireProjector::new(all_pools(), true).project_fields(&unshielded_raw, &mut out).unwrap()
+    );
+}
+
+#[test]
+fn upgrade_pre_ironwood_upgrades_only_sapling_orchard_below_activation() {
+    let sapling_orchard = PoolSelection::from_mempool_request(
+        &[proto::PoolType::Sapling as i32, proto::PoolType::Orchard as i32],
+        false,
+    )
+    .unwrap();
+    assert!(!sapling_orchard.is_all());
+    assert_eq!(sapling_orchard.upgrade_pre_ironwood(false), PoolSelection::ALL_SHIELDED);
+    assert_eq!(sapling_orchard.upgrade_pre_ironwood(true), sapling_orchard);
+
+    // Selections missing Sapling or Orchard, or requesting transparent data, never upgrade.
+    for (pool_types, pq) in [
+        (vec![proto::PoolType::Sapling as i32], false),
+        (vec![proto::PoolType::Orchard as i32], false),
+        (vec![proto::PoolType::Ironwood as i32], false),
+        (
+            vec![
+                proto::PoolType::Sapling as i32,
+                proto::PoolType::Orchard as i32,
+                proto::PoolType::Transparent as i32,
+            ],
+            false,
+        ),
+        (
+            vec![
+                proto::PoolType::Sapling as i32,
+                proto::PoolType::Orchard as i32,
+                proto::PoolType::PqTransparent as i32,
+            ],
+            true,
+        ),
+    ] {
+        let selection = PoolSelection::from_mempool_request(&pool_types, pq).unwrap();
+        assert_eq!(selection.upgrade_pre_ironwood(false), selection, "{pool_types:?}");
+        assert_eq!(selection.upgrade_pre_ironwood(true), selection, "{pool_types:?}");
+    }
 }
 
 #[test]

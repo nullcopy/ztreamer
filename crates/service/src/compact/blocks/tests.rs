@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    range::{
+        INITIAL_SLAB_BYTES_PER_BLOCK, MAX_SLAB_HINT_BYTES, MIN_SLAB_BYTES_PER_BLOCK,
+        next_slab_bytes_per_block, slab_capacity_hint,
+    },
+    *,
+};
 use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
@@ -163,160 +169,373 @@ async fn streams_cross_range_descending_and_fetches_transparent_data() {
     assert!(!info.zcashd_subversion.is_empty());
 }
 
+/// Request modes covering both `range_as` (unfiltered all-pools) and
+/// `projected_encoded_range_stream` (filtered pool and nullifier projections).
+fn encoded_range_modes() -> [(&'static str, Vec<i32>, bool); 3] {
+    [
+        ("unfiltered", Vec::new(), false),
+        ("orchard_only", vec![proto::PoolType::Orchard as i32], false),
+        ("nullifiers", Vec::new(), true),
+    ]
+}
+
+fn range_with_pools(start: u32, end: u32, pool_types: &[i32]) -> proto::BlockRange {
+    let mut request = range(start, end);
+    request.pool_types = pool_types.to_vec();
+    request
+}
+
 #[tokio::test]
 async fn range_admission_is_shared_and_releases_on_drop() {
     let ctx = EphemeralService::sealed_through(200).await;
     let clone = ctx.service.clone();
-    let mut streams = Vec::new();
-    for _ in 0..DEFAULT_MAX_CONCURRENT_RANGES.get() {
-        streams.push(ctx.service.encoded_range(range(0, 200), false).await.unwrap());
+
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let mut streams = Vec::new();
+        for _ in 0..DEFAULT_MAX_CONCURRENT_RANGES.get() {
+            streams.push(
+                ctx.service
+                    .encoded_range(range_with_pools(0, 200, &pools), nullifiers)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Poll once to prove the limit applies across service clones.
+        let waiting = clone.encoded_range(range_with_pools(0, 200, &pools), nullifiers);
+        tokio::pin!(waiting);
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+            })
+            .await,
+            "{label}: waiting stream must block when all range permits are held"
+        );
+        drop(streams.pop());
+        let mut admitted = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("dropping a response frees a slot")
+            .unwrap();
+        let mut count = 0;
+        while let Some(block) = admitted.next().await {
+            block.unwrap();
+            count += 1;
+        }
+        assert_eq!(count, 201, "{label}");
+        // A drained but undropped stream still holds its permit; dropping it releases the slot.
+        let still_waiting = clone.encoded_range(range_with_pools(0, 0, &pools), nullifiers);
+        tokio::pin!(still_waiting);
+        assert!(
+            std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(
+                    std::future::Future::poll(still_waiting.as_mut(), cx).is_pending(),
+                )
+            })
+            .await,
+            "{label}: drained stream must hold its permit until dropped"
+        );
+        drop(admitted);
+        let _next_stream = tokio::time::timeout(Duration::from_secs(1), still_waiting)
+            .await
+            .expect("dropping a drained response frees a slot")
+            .unwrap();
+        drop(streams);
     }
-    // Poll once to prove the limit applies across service clones.
-    let waiting = clone.encoded_range(range(0, 200), false);
-    tokio::pin!(waiting);
+
+    // Unfiltered (`range_as`) and projected (`projected_encoded_range_stream`) share one pool.
+    let limited = ctx.service.clone().with_max_concurrent_ranges(NonZeroUsize::new(1));
+    let held_projected = limited
+        .encoded_range(range_with_pools(0, 200, &[proto::PoolType::Orchard as i32]), false)
+        .await
+        .unwrap();
+    let waiting_unfiltered = limited.encoded_range(range(0, 200), false);
+    tokio::pin!(waiting_unfiltered);
     assert!(
         std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), cx).is_pending())
+            std::task::Poll::Ready(
+                std::future::Future::poll(waiting_unfiltered.as_mut(), cx).is_pending(),
+            )
         })
         .await
     );
-    drop(streams.pop());
-    let mut admitted = tokio::time::timeout(Duration::from_secs(1), waiting)
+    drop(held_projected);
+    let _admitted = tokio::time::timeout(Duration::from_secs(1), waiting_unfiltered)
         .await
-        .expect("dropping a response frees a slot")
+        .expect("dropping projected stream admits unfiltered stream")
         .unwrap();
-    let mut count = 0;
-    while let Some(block) = admitted.next().await {
-        block.unwrap();
-        count += 1;
-    }
-    assert_eq!(count, 201);
-    drop(admitted);
-    let _next_stream =
-        tokio::time::timeout(Duration::from_secs(1), ctx.service.encoded_range(range(0, 0), false))
-            .await
-            .expect("completed response frees a slot")
-            .unwrap();
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_full_range_limit_fails_with_unavailable_after_the_admission_timeout() {
     let ctx = EphemeralService::sealed_through(200).await;
     let service = ctx.service.with_max_concurrent_ranges(NonZeroUsize::new(1));
-    let _held = service.encoded_range(range(0, 200), false).await.unwrap();
 
-    let started = tokio::time::Instant::now();
-    let error = service.encoded_range(range(0, 200), false).await.err().unwrap();
-    assert_eq!(started.elapsed(), RANGE_ADMISSION_TIMEOUT);
-    assert_eq!(error.code(), tonic::Code::Unavailable);
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let _held =
+            service.encoded_range(range_with_pools(0, 200, &pools), nullifiers).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let error = service
+            .encoded_range(range_with_pools(0, 200, &pools), nullifiers)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(started.elapsed(), RANGE_ADMISSION_TIMEOUT, "{label}");
+        assert_eq!(error.code(), tonic::Code::Unavailable, "{label}");
+    }
 }
 
 #[tokio::test]
 async fn range_stream_survives_a_durable_advance_mid_flight() {
-    let ctx = EphemeralService::sealed_through(200).await;
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let ctx = EphemeralService::sealed_through(200).await;
 
-    let mut stream = ctx
-        .service
-        .encoded_range(range(0, 200), false)
-        .await
-        .unwrap()
-        .map(|block| block.map(|block| block.into_decoded().unwrap()));
-    assert_eq!(stream.next().await.unwrap().unwrap().height, 0);
+        let mut stream = ctx
+            .service
+            .encoded_range(range_with_pools(0, 200, &pools), nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.map(|block| block.into_decoded().unwrap()));
+        assert_eq!(stream.next().await.unwrap().unwrap().height, 0, "{label}");
 
-    // A durable advance lands under the stream.
-    let mut builder = OrderedBuilder::new(ctx.state, 1024 * 1024).unwrap();
-    for height in 201..=205 {
-        builder.push(parsed(height)).unwrap();
+        // A durable advance lands under the stream.
+        let mut builder = OrderedBuilder::new(ctx.state, 1024 * 1024).unwrap();
+        for height in 201..=205 {
+            builder.push(parsed(height)).unwrap();
+        }
+        let batch = builder
+            .build_batch(Some(205), Some(205), 1024 * 1024)
+            .unwrap()
+            .expect("the builder holds five blocks");
+        let advanced = ctx.index.write(batch).unwrap();
+        assert_eq!(advanced.generation(), ctx.state.generation() + 1, "{label}");
+
+        let mut heights = vec![0];
+        while let Some(block) = stream.next().await {
+            heights.push(block.unwrap().height);
+        }
+        assert_eq!(heights, (0..=200).collect::<Vec<_>>(), "{label}");
     }
-    let batch = builder
-        .build_batch(Some(205), Some(205), 1024 * 1024)
-        .unwrap()
-        .expect("the builder holds five blocks");
-    let advanced = ctx.index.write(batch).unwrap();
-    assert_eq!(advanced.generation(), ctx.state.generation() + 1);
-
-    let mut heights = vec![0];
-    while let Some(block) = stream.next().await {
-        heights.push(block.unwrap().height);
-    }
-    assert_eq!(heights, (0..=200).collect::<Vec<_>>());
 }
 
 #[tokio::test]
 async fn range_stream_refuses_a_reorg_it_cannot_chain_onto() {
-    let ctx = EphemeralService::sealed_through(200).await;
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let ctx = EphemeralService::sealed_through(200).await;
 
-    let mut stream = ctx
-        .service
-        .encoded_range(range(0, 200), false)
-        .await
-        .unwrap()
-        .map(|block| block.map(|block| block.into_decoded().unwrap()));
-    assert_eq!(stream.next().await.unwrap().unwrap().height, 0);
+        let mut stream = ctx
+            .service
+            .encoded_range(range_with_pools(0, 200, &pools), nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.map(|block| block.into_decoded().unwrap()));
+        assert_eq!(stream.next().await.unwrap().unwrap().height, 0, "{label}");
 
-    // A competing chain replaces everything above 30; the next chunk cannot link onto 63.
-    let fork_hash = |height: u32| {
-        let mut digest = hash(height);
-        digest.0[31] = 0xff;
-        digest
-    };
-    let fork: Vec<CompactBlockRecord> = (31..=205)
-        .map(|height| {
-            let mut forked = record(height);
-            forked.hash = fork_hash(height);
-            if height > 31 {
-                forked.previous_hash = fork_hash(height - 1);
-            }
-            forked
-        })
-        .collect();
-    ctx.index
-        .replace_mutable_suffix(ctx.state.generation(), BlockId::new(30, hash(30)), fork, None)
-        .unwrap();
+        // A competing chain replaces everything above 30; the next chunk cannot link onto 63.
+        let fork_hash = |height: u32| {
+            let mut digest = hash(height);
+            digest.0[31] = 0xff;
+            digest
+        };
+        let fork: Vec<CompactBlockRecord> = (31..=205)
+            .map(|height| {
+                let mut forked = record(height);
+                forked.hash = fork_hash(height);
+                if height > 31 {
+                    forked.previous_hash = fork_hash(height - 1);
+                }
+                forked
+            })
+            .collect();
+        ctx.index
+            .replace_mutable_suffix(ctx.state.generation(), BlockId::new(30, hash(30)), fork, None)
+            .unwrap();
 
-    let mut heights = vec![0];
-    let mut refusal = None;
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(block) => heights.push(block.height),
-            Err(status) => {
-                refusal = Some(status);
-                break;
+        let mut heights = vec![0];
+        let mut refusal = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(block) => heights.push(block.height),
+                Err(status) => {
+                    refusal = Some(status);
+                    break;
+                }
             }
         }
+        assert_eq!(heights, (0..=63).collect::<Vec<_>>(), "{label}");
+        assert_eq!(
+            refusal.expect("the boundary is refused").code(),
+            tonic::Code::Unavailable,
+            "{label}"
+        );
+        assert!(stream.next().await.is_none(), "{label}: stream must end after refusal");
     }
-    assert_eq!(heights, (0..=63).collect::<Vec<_>>());
-    assert_eq!(refusal.expect("the boundary is refused").code(), tonic::Code::Unavailable);
+}
+
+#[tokio::test]
+async fn range_stream_reports_reorg_when_chain_shrinks_below_cursor() {
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let ctx = EphemeralService::sealed_through(200).await;
+
+        let mut stream = ctx
+            .service
+            .encoded_range(range_with_pools(0, 200, &pools), nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.map(|block| block.into_decoded().unwrap()));
+        assert_eq!(stream.next().await.unwrap().unwrap().height, 0, "{label}");
+
+        // Truncate the mutable suffix to height 30 so the next durable chunk (64..=127) hits
+        // `IndexError::Coverage` and maps to `reorganized(64)`.
+        ctx.index
+            .replace_mutable_suffix(
+                ctx.state.generation(),
+                BlockId::new(30, hash(30)),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+
+        let mut heights = vec![0];
+        let mut refusal = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(block) => heights.push(block.height),
+                Err(status) => {
+                    refusal = Some(status);
+                    break;
+                }
+            }
+        }
+        assert_eq!(heights, (0..=63).collect::<Vec<_>>(), "{label}");
+        let status = refusal.expect("shrunk chain is reported as reorg");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{label}");
+        assert!(
+            status.message().contains("reorganized while streaming at height 64"),
+            "{label}: {}",
+            status.message()
+        );
+        assert!(stream.next().await.is_none(), "{label}: stream must end after refusal");
+    }
 }
 
 #[tokio::test]
 async fn descending_range_from_the_volatile_head_survives_an_advance() {
-    let ctx = EphemeralService::sealed_through(200).await;
-    ctx.follower.publish_head(ctx.state, vec![record(201), record(202)]).unwrap();
+    for (label, pools, nullifiers) in encoded_range_modes() {
+        let ctx = EphemeralService::sealed_through(200).await;
+        ctx.follower.publish_head(ctx.state, vec![record(201), record(202)]).unwrap();
 
-    // The first chunk is volatile, the rest is durable and read after an advance.
-    let mut stream = ctx
-        .service
-        .encoded_range(range(202, 100), false)
-        .await
-        .unwrap()
-        .map(|block| block.map(|block| block.into_decoded().unwrap()));
-    assert_eq!(stream.next().await.unwrap().unwrap().height, 202);
-    let mut builder = OrderedBuilder::new(ctx.state, 1024 * 1024).unwrap();
-    for height in 201..=205 {
-        builder.push(parsed(height)).unwrap();
-    }
-    let batch = builder
-        .build_batch(Some(205), Some(205), 1024 * 1024)
-        .unwrap()
-        .expect("the builder holds five blocks");
-    ctx.index.write(batch).unwrap();
+        // The first chunk is volatile, the rest is durable and read after an advance.
+        let mut stream = ctx
+            .service
+            .encoded_range(range_with_pools(202, 100, &pools), nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.map(|block| block.into_decoded().unwrap()));
+        assert_eq!(stream.next().await.unwrap().unwrap().height, 202, "{label}");
+        let mut builder = OrderedBuilder::new(ctx.state, 1024 * 1024).unwrap();
+        for height in 201..=205 {
+            builder.push(parsed(height)).unwrap();
+        }
+        let batch = builder
+            .build_batch(Some(205), Some(205), 1024 * 1024)
+            .unwrap()
+            .expect("the builder holds five blocks");
+        ctx.index.write(batch).unwrap();
 
-    let mut heights = vec![202];
-    while let Some(block) = stream.next().await {
-        heights.push(block.unwrap().height);
+        let mut heights = vec![202];
+        while let Some(block) = stream.next().await {
+            heights.push(block.unwrap().height);
+        }
+        assert_eq!(heights, (100..=202).rev().collect::<Vec<_>>(), "{label}");
     }
-    assert_eq!(heights, (100..=202).rev().collect::<Vec<_>>());
+}
+
+#[test]
+fn slab_capacity_hint_bounds_and_recovers_after_dense_chunk() {
+    // Chunk 0 starts with the initial per-block estimate.
+    let mut prev_bytes_per_block = INITIAL_SLAB_BYTES_PER_BLOCK;
+    assert_eq!(slab_capacity_hint(64, prev_bytes_per_block), 64 * INITIAL_SLAB_BYTES_PER_BLOCK);
+
+    // Chunk 0 is a huge 20 MiB Sandblast chunk (64 blocks -> ~327 KiB/block).
+    prev_bytes_per_block = next_slab_bytes_per_block(20 * 1024 * 1024, 64);
+    // Chunk 1 must NEVER pre-allocate 20 MiB: it is capped at MAX_SLAB_HINT_BYTES (512 KiB).
+    assert_eq!(slab_capacity_hint(64, prev_bytes_per_block), MAX_SLAB_HINT_BYTES);
+
+    // Chunk 1 drops to a sparse 5 KiB output (64 blocks -> 80 B/block, floored at 128 B/block).
+    prev_bytes_per_block = next_slab_bytes_per_block(5 * 1024, 64);
+    assert_eq!(prev_bytes_per_block, MIN_SLAB_BYTES_PER_BLOCK);
+    // Chunk 2 shrinks right back down to 8 KiB instead of retaining the dense watermark.
+    assert_eq!(slab_capacity_hint(64, prev_bytes_per_block), 64 * MIN_SLAB_BYTES_PER_BLOCK);
+
+    // A 1-block final tail scales down to a single block's estimate (128 B).
+    assert_eq!(slab_capacity_hint(1, prev_bytes_per_block), MIN_SLAB_BYTES_PER_BLOCK);
+
+    // Even a 1-block tail right after a gigantic chunk stays bounded by MAX_SLAB_HINT_BYTES.
+    let giant = next_slab_bytes_per_block(128 * 1024 * 1024, 64);
+    assert_eq!(slab_capacity_hint(1, giant), MAX_SLAB_HINT_BYTES);
+    // Saturating arithmetic handles extreme inputs without overflow.
+    assert_eq!(slab_capacity_hint(usize::MAX, usize::MAX), MAX_SLAB_HINT_BYTES);
+    assert_eq!(next_slab_bytes_per_block(0, 0), MIN_SLAB_BYTES_PER_BLOCK);
+}
+
+#[tokio::test]
+async fn projected_encoded_range_streams_dense_to_sparse_and_single_block_tail() {
+    use ztreamer_chain::types::{CompactShieldedAction, CompactTransaction};
+
+    // 193 blocks: chunk 0 (0..=63) is dense (> MAX_SLAB_HINT_BYTES), chunks 1..=2 (64..=191) are
+    // sparse, and chunk 3 (192) is a 1-block tail.
+    let action = CompactShieldedAction {
+        nullifier: [0x11; 32],
+        commitment: [0x22; 32],
+        ephemeral_key: [0x33; 32],
+        ephemeral_key_shifted: None,
+        ciphertext: [0x44; 52],
+    };
+    let dense_txs = vec![CompactTransaction {
+        index: 1,
+        txid: zakura_chain::transaction::Hash([0xaa; 32]),
+        fee: 10_000,
+        sapling_spends: Vec::new(),
+        sapling_outputs: Vec::new(),
+        orchard_actions: vec![action; 60],
+        ironwood_actions: Vec::new(),
+    }];
+    let records: Vec<CompactBlockRecord> = (0..=192)
+        .map(|height| {
+            let txs = if height < 64 { dense_txs.clone() } else { Vec::new() };
+            ztreamer_chain::test_utils::record(height, txs)
+        })
+        .collect();
+    let dense_chunk_bytes: usize =
+        records[..64].iter().map(|record| record.to_proto().encoded_len()).sum();
+    assert!(
+        dense_chunk_bytes > MAX_SLAB_HINT_BYTES,
+        "chunk 0 must exceed MAX_SLAB_HINT_BYTES to exercise growth beyond the cap"
+    );
+
+    let ctx = EphemeralService::with_records(&records, None).await;
+    for (pools, nullifiers) in [(vec![proto::PoolType::Orchard as i32], false), (Vec::new(), true)]
+    {
+        let req = range_with_pools(0, 192, &pools);
+        let actual: Vec<Vec<u8>> = ctx
+            .service
+            .encoded_range(req.clone(), nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.unwrap().to_bytes().to_vec())
+            .collect()
+            .await;
+        let expected: Vec<Vec<u8>> = ctx
+            .service
+            .range(req, nullifiers)
+            .await
+            .unwrap()
+            .map(|block| block.unwrap().encode_to_vec())
+            .collect()
+            .await;
+        assert_eq!(actual.len(), 193);
+        assert_eq!(actual, expected);
+    }
 }
 
 /// A chain of six blocks. Blocks 4 and 5 hold the transactions of mainnet block 1,687,121 after
@@ -948,4 +1167,245 @@ async fn unary_block_lookups_enforce_shared_work_admission() {
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert!(error.message().contains("unary-block"), "{}", error.message());
     }
+}
+
+#[tokio::test]
+async fn encoded_range_upgrades_pre_ironwood_sapling_orchard_and_filters_post_ironwood() {
+    use std::{collections::HashSet, ops::RangeInclusive};
+
+    use prost::Message as _;
+    use sapling_crypto::Node as SaplingNode;
+    use zakura_chain::{
+        amount::{Amount, NonNegative},
+        ironwood,
+        parameters::{
+            Network,
+            testnet::{ConfiguredActivationHeights, RegtestParameters},
+        },
+        subtree::NoteCommitmentSubtreeIndex,
+        transaction::{self, Transaction, UnminedTx},
+    };
+    use ztreamer_backend::{
+        AddressUtxo, BackendError, MinedTransaction, StandardFee, Submission, Subtrees,
+        TransparentAddress,
+    };
+    use ztreamer_chain::types::{CompactSaplingOutput, CompactShieldedAction, CompactTransaction};
+
+    struct NetworkBackend(Network);
+
+    #[tonic::async_trait]
+    impl StateBackend for NetworkBackend {
+        fn network(&self) -> Network {
+            self.0.clone()
+        }
+        async fn tip_height(&self) -> Result<Option<block::Height>, BackendError> {
+            EmptyChain.tip_height().await
+        }
+        async fn block(&self, hash: block::Hash) -> Result<Option<BlockHandle>, BackendError> {
+            EmptyChain.block(hash).await
+        }
+        async fn block_at_height(
+            &self,
+            height: block::Height,
+        ) -> Result<Option<BlockHandle>, BackendError> {
+            EmptyChain.block_at_height(height).await
+        }
+        async fn transaction(
+            &self,
+            hash: transaction::Hash,
+        ) -> Result<Option<MinedTransaction>, BackendError> {
+            EmptyChain.transaction(hash).await
+        }
+        async fn tree_state(&self, hash: block::Hash) -> Result<TreeState, BackendError> {
+            EmptyChain.tree_state(hash).await
+        }
+        async fn sapling_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<SaplingNode>, BackendError> {
+            EmptyChain.sapling_subtrees(start, limit).await
+        }
+        async fn orchard_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<orchard::tree::Node>, BackendError> {
+            EmptyChain.orchard_subtrees(start, limit).await
+        }
+        async fn ironwood_subtrees(
+            &self,
+            start: NoteCommitmentSubtreeIndex,
+            limit: Option<NoteCommitmentSubtreeIndex>,
+        ) -> Result<Subtrees<ironwood::tree::Node>, BackendError> {
+            EmptyChain.ironwood_subtrees(start, limit).await
+        }
+        async fn address_transaction_ids(
+            &self,
+            address: TransparentAddress,
+            heights: RangeInclusive<block::Height>,
+        ) -> Result<Vec<transaction::Hash>, BackendError> {
+            EmptyChain.address_transaction_ids(address, heights).await
+        }
+        async fn address_balance(
+            &self,
+            addresses: HashSet<TransparentAddress>,
+        ) -> Result<Amount<NonNegative>, BackendError> {
+            EmptyChain.address_balance(addresses).await
+        }
+        async fn address_utxos(
+            &self,
+            addresses: HashSet<TransparentAddress>,
+        ) -> Result<Vec<AddressUtxo>, BackendError> {
+            EmptyChain.address_utxos(addresses).await
+        }
+        async fn mempool_transactions(&self) -> Result<Vec<UnminedTx>, BackendError> {
+            EmptyChain.mempool_transactions().await
+        }
+        async fn submit_transaction(
+            &self,
+            transaction: Transaction,
+        ) -> Result<Submission, BackendError> {
+            EmptyChain.submit_transaction(transaction).await
+        }
+        async fn standard_fee(&self) -> Result<StandardFee, BackendError> {
+            EmptyChain.standard_fee().await
+        }
+    }
+
+    let make_action = |byte: u8| CompactShieldedAction {
+        nullifier: [byte; 32],
+        commitment: [byte; 32],
+        ephemeral_key: [byte; 32],
+        ephemeral_key_shifted: ztreamer_chain::epk_shift::ENABLED.then_some([byte ^ 0x55; 32]),
+        ciphertext: [byte; 52],
+    };
+    let mut sizes = TreeSizes::default();
+    let records: Vec<CompactBlockRecord> = (0..=5)
+        .map(|height| {
+            let txs = match height {
+                0..=1 => Vec::new(),
+                2..=3 => vec![CompactTransaction {
+                    index: 1,
+                    txid: transaction::Hash([height as u8; 32]),
+                    fee: 1_000,
+                    sapling_spends: vec![[height as u8; 32]],
+                    sapling_outputs: vec![CompactSaplingOutput {
+                        cmu: [height as u8; 32],
+                        ephemeral_key: [height as u8; 32],
+                        ciphertext: [height as u8; 52],
+                    }],
+                    orchard_actions: vec![make_action(height as u8 + 10)],
+                    ironwood_actions: Vec::new(),
+                }],
+                _ => vec![
+                    CompactTransaction {
+                        index: 1,
+                        txid: transaction::Hash([height as u8; 32]),
+                        fee: 1_000,
+                        sapling_spends: vec![[height as u8; 32]],
+                        sapling_outputs: Vec::new(),
+                        orchard_actions: vec![make_action(height as u8 + 20)],
+                        ironwood_actions: vec![make_action(height as u8 + 30)],
+                    },
+                    CompactTransaction {
+                        index: 2,
+                        txid: transaction::Hash([height as u8 + 50; 32]),
+                        fee: 2_000,
+                        sapling_spends: Vec::new(),
+                        sapling_outputs: Vec::new(),
+                        orchard_actions: Vec::new(),
+                        ironwood_actions: vec![make_action(height as u8 + 40)],
+                    },
+                ],
+            };
+            let mut rec = ztreamer_chain::test_utils::record(height, txs);
+            sizes = sizes.checked_add(rec.additions()).unwrap();
+            rec.end_tree_sizes = sizes;
+            rec
+        })
+        .collect();
+
+    // NU6.3 (Ironwood) activates at height 4.
+    let nu6_3_network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            nu5: Some(1),
+            nu6: Some(1),
+            nu6_1: Some(1),
+            nu6_2: Some(1),
+            nu6_3: Some(4),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let ctx =
+        EphemeralService::with_backend(&records[..5], None, NetworkBackend(nu6_3_network)).await;
+    ctx.follower.publish_head(ctx.state, vec![records[5].clone()]).unwrap();
+
+    // Strictly below NU6.3 (ascending and descending) upgrades [Sapling, Orchard] to fast path.
+    assert!(!ctx.service.range_has_ironwood(0, 3));
+    assert!(!ctx.service.range_has_ironwood(3, 0));
+    // Reaching or crossing NU6.3 (ascending and descending) keeps explicit Ironwood filtering.
+    assert!(ctx.service.range_has_ironwood(2, 4));
+    assert!(ctx.service.range_has_ironwood(4, 2));
+    assert!(ctx.service.range_has_ironwood(2, 5));
+    assert!(ctx.service.range_has_ironwood(5, 2));
+
+    let sapling_orchard = vec![proto::PoolType::Sapling as i32, proto::PoolType::Orchard as i32];
+    for (start, end) in [(0, 3), (3, 0), (2, 5), (5, 2), (4, 5)] {
+        for nullifiers in [false, true] {
+            let mut req = range(start, end);
+            req.pool_types = sapling_orchard.clone();
+            let actual: Vec<Vec<u8>> = ctx
+                .service
+                .encoded_range(req.clone(), nullifiers)
+                .await
+                .unwrap()
+                .map(|block| block.unwrap().to_bytes().to_vec())
+                .collect()
+                .await;
+            let expected: Vec<Vec<u8>> = ctx
+                .service
+                .range(req, nullifiers)
+                .await
+                .unwrap()
+                .map(|block| block.unwrap().encode_to_vec())
+                .collect()
+                .await;
+            assert_eq!(actual, expected, "range ({start}..={end}) nullifiers={nullifiers}");
+            // Post-Ironwood blocks must have zero ironwood_actions after [Sapling, Orchard] filtering.
+            for bytes in &actual {
+                let decoded = proto::CompactBlock::decode(bytes.as_slice()).unwrap();
+                assert!(decoded.vtx.iter().all(|tx| tx.ironwood_actions.is_empty()));
+                if decoded.height >= 4 && !nullifiers {
+                    // The ironwood-only tx (index 2) must be dropped.
+                    assert_eq!(decoded.vtx.len(), 1);
+                    assert_eq!(decoded.vtx[0].index, 1);
+                }
+            }
+        }
+    }
+
+    // When NU6.3 is unscheduled, Ironwood is never active.
+    let no_nu6_3 = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            nu5: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let pre_ctx =
+        EphemeralService::with_backend(&records[..4], None, NetworkBackend(no_nu6_3)).await;
+    assert!(!pre_ctx.service.range_has_ironwood(0, 3));
+    assert!(!pre_ctx.service.range_has_ironwood(0, u32::MAX));
 }

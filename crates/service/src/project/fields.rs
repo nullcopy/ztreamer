@@ -13,6 +13,11 @@ impl<'a> WireFields<'a> {
         Self(message)
     }
 
+    /// The number of unread bytes remaining in the message.
+    pub(crate) const fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     fn read(&mut self) -> Result<WireField<'a>, CodecError> {
         let message = self.0;
         let mut rest = message;

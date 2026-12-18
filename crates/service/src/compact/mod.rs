@@ -249,6 +249,12 @@ impl CompactService {
         }
     }
 
+    /// The first height on this network that can carry Ironwood actions, or `None` when NU6.3 is
+    /// not scheduled.
+    pub(crate) fn ironwood_activation_height(&self) -> Option<u32> {
+        NetworkUpgrade::Nu6_3.activation_height(&self.backend.network()).map(|height| height.0)
+    }
+
     /// The first height on this network that can carry v7 post-quantum transparent inputs and
     /// outputs, or `None` when NU8 is not scheduled.
     pub(crate) fn nu8_activation_height(&self) -> Option<u32> {

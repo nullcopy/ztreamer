@@ -19,7 +19,9 @@ use super::{
     range_meta::RangeMetaTable,
     tree_tables::{TreeLows, TreeNodes},
 };
-use ztreamer_chain::codec::{CodecError, CompactBlockRecord, RangeDecoder, StoredBlock, TreeSizes};
+use ztreamer_chain::codec::{
+    CodecError, CompactBlockRecord, EncodedBlockRef, RangeDecoder, StoredBlock, TreeSizes,
+};
 
 type HeightDb = Database<U32<BigEndian>, Bytes>;
 type HeightIter<'txn> = RoIter<'txn, U32<BigEndian>, Bytes>;
@@ -76,6 +78,27 @@ impl Tables {
         }
         T::decode(self.mutable_blocks.get(txn, height)?.ok_or(IndexError::Coverage { height })?)
             .map_err(Into::into)
+    }
+
+    /// Borrows the encoded block at `height` for the lifetime of `txn`.
+    pub(crate) fn read_ref<'txn>(
+        &self,
+        txn: &'txn RoTxn<'_>,
+        state: IndexState,
+        height: u32,
+    ) -> Result<EncodedBlockRef<'txn>, IndexError> {
+        if state.durable_tip.is_none_or(|tip| height > tip.height) {
+            return Err(IndexError::Coverage { height });
+        }
+        if state.sealed_through.is_some_and(|sealed| height <= sealed) {
+            let range =
+                self.sealed_ranges.find(txn, height)?.ok_or(IndexError::Coverage { height })?;
+            return range.read_ref(height).map_err(Into::into);
+        }
+        EncodedBlockRef::decode(
+            self.mutable_blocks.get(txn, height)?.ok_or(IndexError::Coverage { height })?,
+        )
+        .map_err(Into::into)
     }
 
     /// Returns whether any of the three block tables holds a row.
@@ -190,6 +213,12 @@ impl<'txn> SealedRange<'txn> {
     pub(crate) fn read<T: StoredBlock>(&self, height: u32) -> Result<T, CodecError> {
         let index = height.checked_sub(self.start).ok_or(CodecError::RangeIndex)?;
         self.decoder.record_as(index as usize)
+    }
+
+    /// Borrows the encoded record at the absolute `height` without copying its protobuf payload.
+    pub(crate) fn read_ref(&self, height: u32) -> Result<EncodedBlockRef<'txn>, CodecError> {
+        let index = height.checked_sub(self.start).ok_or(CodecError::RangeIndex)?;
+        self.decoder.record_ref(index as usize)
     }
 
     /// Checks the chain of the range on top of the block below it, which has the hash `parent`
