@@ -1,6 +1,7 @@
 //! Block and block-range requests, served from the volatile head and the compact index. A
 //! block request by height above the visible tip is served from the node.
 
+mod frames;
 mod node;
 mod range;
 
@@ -8,17 +9,18 @@ use std::{ops::Range, sync::Arc};
 
 use prost::{Message as _, bytes::Bytes};
 use tokio_stream::StreamExt;
-use tonic::Status;
+use tonic::{Request, Response, Status};
 use zakura_chain::block;
 use ztreamer_backend::{BlockHandle, StateBackend};
 use ztreamer_chain::codec::{
     CodecError, EncodedBlockRecord, ProtobufBlockRecord, RecordHeader, StoredBlock,
 };
 use ztreamer_index::index::IndexError;
-use ztreamer_protocol::{EncodedCompactBlock, proto};
+use ztreamer_protocol::{EncodedCompactBlock, EncodedRangeFrames, proto};
 use ztreamer_sync::head::ServingSnapshot;
 
 use self::{
+    frames::RangeFrameCursor,
     node::node_block,
     range::{
         INITIAL_SLAB_BYTES_PER_BLOCK, RangeCursor, next_slab_bytes_per_block, range_heights,
@@ -109,6 +111,35 @@ impl CompactService {
             }
             key => Ok((self.indexed_record_as(&snapshot, key, permit).await?, None)),
         }
+    }
+
+    /// Answers uncompressed `GetBlockRange` (`nullifiers = false`) or `GetBlockRangeNullifiers`
+    /// (`nullifiers = true`) with pre-framed, pre-batched gRPC chunks, bypassing per-block `Bytes`
+    /// allocations and tonic's `ProstEncoder`. Falls back to the standard path when transparent or
+    /// PQ overlays require full blocks from the node.
+    pub(crate) async fn encoded_range_frames(
+        &self,
+        request: Request<proto::BlockRange>,
+        nullifiers: bool,
+    ) -> Result<EncodedRangeFrames, Status> {
+        let pools = PoolSelection::from_range_request(
+            &request.get_ref().pool_types,
+            nullifiers,
+            self.pq_compact_support,
+        )?;
+        let (start, end) = range_heights(request.get_ref())?;
+        if self.range_needs_full_blocks(pools, start, end) {
+            return Ok(EncodedRangeFrames::Fallback(request));
+        }
+        let pools = if nullifiers {
+            pools
+        } else {
+            pools.upgrade_pre_ironwood(self.range_has_ironwood(start, end))
+        };
+        let admitted = self.admit_range(request.get_ref()).await?;
+        let stream =
+            RangeFrameCursor::into_stream(Arc::clone(&self.index), admitted, pools, nullifiers);
+        Ok(EncodedRangeFrames::Frames(Response::new(stream)))
     }
 
     /// Answers `GetBlockRange`, or `GetBlockRangeNullifiers` when `nullifiers` is set.
@@ -289,7 +320,7 @@ impl CompactService {
                                 let offset = slab.len();
                                 projector.project_into(record.payload, &mut slab)?;
                                 slices.push(offset..slab.len());
-                                Ok(())
+                                Ok(true)
                             })
                         })
                     } else {
@@ -395,11 +426,11 @@ impl CompactService {
 }
 
 /// A validated block-range request together with its serving snapshot and `Ranges` work permit.
-struct AdmittedRange {
-    start: u32,
-    end: u32,
-    snapshot: ServingSnapshot,
-    permit: WorkPermit,
+pub(crate) struct AdmittedRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) snapshot: ServingSnapshot,
+    pub(crate) permit: WorkPermit,
 }
 
 async fn full_block_for(

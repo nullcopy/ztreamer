@@ -5228,6 +5228,7 @@ dependencies = [
 name = "ztreamer-protocol"
 version = "0.4.4"
 dependencies = [
+ "http-body",
  "prost",
  "tonic",
  "tonic-prost",

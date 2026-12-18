@@ -1270,7 +1270,7 @@ fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
                     record.header.previous_hash,
                     record.payload.to_vec(),
                 ));
-                Ok(())
+                Ok(true)
             })
             .unwrap();
         assert_eq!(borrowed.len(), owned.len());
@@ -1282,6 +1282,16 @@ fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
         }
     }
 
+    // Returning `Ok(false)` stops cleanly after the current block.
+    let mut stopped = Vec::new();
+    snapshot
+        .read_encoded_blocks(998, 1_002, |record| {
+            stopped.push(record.header.height);
+            Ok(record.header.height < 1_000)
+        })
+        .unwrap();
+    assert_eq!(stopped, [998, 999, 1_000]);
+
     // Returning an error from the visitor stops immediately and propagates the error.
     let mut visited = Vec::new();
     let error = snapshot
@@ -1290,7 +1300,7 @@ fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
             if record.header.height == 1_000 {
                 return Err(IndexError::from(CodecError::InvalidRecord));
             }
-            Ok(())
+            Ok(true)
         })
         .unwrap_err();
     assert!(matches!(error, IndexError::Codec(CodecError::InvalidRecord)));

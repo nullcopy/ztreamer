@@ -105,20 +105,20 @@ impl<'index> IndexSnapshot<'index> {
     /// into `visit` without copying its protobuf payload. `end` below `start` reads in descending
     /// order.
     ///
-    /// Returning `Err(error)` from `visit` stops immediately and propagates `error`.
+    /// Returning `Ok(false)` stops cleanly after the current block. Returning `Err(error)` stops
+    /// immediately and propagates `error`.
     pub fn read_encoded_blocks(
         &self,
         start: u32,
         end: u32,
-        mut visit: impl FnMut(EncodedBlockRef<'_>) -> Result<(), IndexError>,
+        mut visit: impl FnMut(EncodedBlockRef<'_>) -> Result<bool, IndexError>,
     ) -> Result<(), IndexError> {
         self.walk_blocks(start, end, |sealed, height| {
             let block = match sealed {
                 Some(range) => range.read_ref(height)?,
                 None => self.tables.read_ref(&self.txn, self.state, height)?,
             };
-            visit(block)?;
-            Ok(true)
+            visit(block)
         })
     }
 

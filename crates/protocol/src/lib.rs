@@ -7,11 +7,16 @@
 
 mod descriptor;
 mod encoded;
+mod encoded_range;
 pub mod p2p;
 mod rpc_stream;
 
 pub use descriptor::{LIGHTWALLET_FILE_DESCRIPTOR_SET, REPLICATE_FILE_DESCRIPTOR_SET};
 pub use encoded::EncodedCompactBlock;
+pub use encoded_range::{
+    EncodedBlockBatcher, EncodedBlockFrame, EncodedBlockFrameStream, EncodedBlockRangeFrames,
+    EncodedRangeFrames, EncodedRangeServer, GRPC_FRAME_PREFIX_LEN,
+};
 pub use rpc_stream::RpcStream;
 
 /// Server bindings that can send a previously encoded CompactBlock.
