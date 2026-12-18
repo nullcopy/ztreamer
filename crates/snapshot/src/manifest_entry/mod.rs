@@ -27,6 +27,16 @@ pub const MAX_RANGES: usize = 10;
 /// commitments, or more. The count includes all three pools.
 pub const MAX_COMMITMENTS: u64 = 1_000_000;
 
+/// Minimum blob length in bytes for parallel BLAKE3 hashing via rayon in
+/// [`BlobDigest::hash_parallel`].
+///
+/// This is a measured heuristic rather than a hardware constant: benchmarks on a 30-core host
+/// showed the crossover over single-threaded `blake3::hash` around 1–2 MiB because waking and
+/// dispatching the process-global rayon pool dominates for smaller blobs (including light ranges
+/// around 150 KiB–1 MiB). At 2 MiB and above, parallel hashing wins across pool sizes while
+/// smaller blobs stay on the fast serial path.
+const PARALLEL_HASH_THRESHOLD: usize = 2 * 1024 * 1024;
+
 /// What a snapshot manifest says about one sealed range.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManifestEntry {
@@ -57,14 +67,35 @@ pub struct ManifestEntry {
 }
 
 impl ManifestEntry {
-    /// Checks that `blob` has the length and the BLAKE3 digest of the entry. It checks the length
-    /// first, because the digest reads the full blob.
+    /// Checks that `blob` has the length and the BLAKE3 digest of the entry, hashing serially on
+    /// the calling thread via [`BlobDigest::hash`]. It checks the length first, because the digest
+    /// reads the full blob.
     pub fn check_blob(&self, blob: &[u8]) -> Result<(), BlobMismatch> {
+        self.check_blob_with(blob, BlobDigest::hash)
+    }
+
+    /// Checks that `blob` has the length and the BLAKE3 digest of the entry, hashing blobs of at
+    /// least 2 MiB in parallel via [`BlobDigest::hash_parallel`]. It checks the length first,
+    /// because the digest reads the full blob.
+    ///
+    /// Intended for single-caller synchronous or offloaded blocking paths; never call this inside
+    /// an async Tokio task poll or from many concurrent CPU workers. See
+    /// [`BlobDigest::hash_parallel`] for thread-pool and panic details.
+    pub fn check_blob_parallel(&self, blob: &[u8]) -> Result<(), BlobMismatch> {
+        self.check_blob_with(blob, BlobDigest::hash_parallel)
+    }
+
+    /// Checks `blob` length first, then compares `hash(blob)` against `self.blob_digest`.
+    fn check_blob_with(
+        &self,
+        blob: &[u8],
+        hash: impl FnOnce(&[u8]) -> BlobDigest,
+    ) -> Result<(), BlobMismatch> {
         let actual = blob.len() as u64;
         if actual != self.blob_len {
             return Err(BlobMismatch::Len { expected: self.blob_len, actual });
         }
-        (BlobDigest::hash(blob) == self.blob_digest).then_some(()).ok_or(BlobMismatch::Digest)
+        (hash(blob) == self.blob_digest).then_some(()).ok_or(BlobMismatch::Digest)
     }
 
     /// Makes an entry from the records of a range and from a range blob. For tests only.
@@ -191,9 +222,34 @@ impl Frontiers {
 pub struct BlobDigest(#[serde(with = "crate::json::hex_bytes")] pub [u8; 32]);
 
 impl BlobDigest {
-    /// Calculates the BLAKE3 digest of `blob`.
+    /// Calculates the BLAKE3 digest of `blob` synchronously on the calling thread.
+    ///
+    /// This method never dispatches to a thread pool and is safe to call from concurrent worker
+    /// threads without global-pool contention.
     pub fn hash(blob: &[u8]) -> Self {
         Self(*blake3::hash(blob).as_bytes())
+    }
+
+    /// Calculates the BLAKE3 digest of `blob`, using the process-global rayon thread pool when
+    /// `blob` is at least 2 MiB and falling back to [`Self::hash`] for smaller inputs.
+    ///
+    /// Produces the exact same BLAKE3 digest as [`Self::hash`]. Parallel calls block the calling
+    /// thread until the global rayon pool finishes, and `RAYON_NUM_THREADS` bounds the worker
+    /// count. Intended only for single-caller synchronous or offloaded blocking paths (such as
+    /// snapshot export and background range metadata filling); never call this inside an async
+    /// Tokio task poll or from many concurrent CPU workers.
+    ///
+    /// # Panics
+    ///
+    /// The first call with a blob of at least 2 MiB lazily initializes the global rayon thread
+    /// pool and panics if the OS refuses to spawn worker threads.
+    pub fn hash_parallel(blob: &[u8]) -> Self {
+        if blob.len() < PARALLEL_HASH_THRESHOLD {
+            return Self::hash(blob);
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_rayon(blob);
+        Self(*hasher.finalize().as_bytes())
     }
 }
 
@@ -259,5 +315,86 @@ mod tests {
 
         later.orchard.clear();
         assert!(!later.follows(&active));
+    }
+
+    #[test]
+    fn known_answer_blake3_vectors_match_serial_and_parallel() {
+        let empty = BlobDigest(
+            hex::decode("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(BlobDigest::hash(b""), empty);
+        assert_eq!(BlobDigest::hash_parallel(b""), empty);
+
+        // Official BLAKE3 test vector for input bytes `i % 251` of length 3.
+        let small: Vec<u8> = (0..3).map(|i| (i % 251) as u8).collect();
+        let expected_small = BlobDigest(
+            hex::decode("e1be4d7a8ab5560aa4199eea339849ba8e293d55ca0a81006726d184519e647f")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(BlobDigest::hash(&small), expected_small);
+        assert_eq!(BlobDigest::hash_parallel(&small), expected_small);
+
+        // Pinned vector above PARALLEL_HASH_THRESHOLD (2 MiB + 17 bytes of `i % 251`).
+        let large: Vec<u8> = (0..PARALLEL_HASH_THRESHOLD + 17).map(|i| (i % 251) as u8).collect();
+        let expected_large = BlobDigest(
+            hex::decode("7f240d1ccdaeedca2693597a3c588de5c98644de40b7fda98b7d0a718447a8cf")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(BlobDigest::hash(&large), expected_large);
+        assert_eq!(BlobDigest::hash_parallel(&large), expected_large);
+    }
+
+    #[test]
+    fn parallel_digest_matches_serial_blake3() {
+        for len in [
+            0,
+            1_024,
+            PARALLEL_HASH_THRESHOLD - 1,
+            PARALLEL_HASH_THRESHOLD,
+            PARALLEL_HASH_THRESHOLD + 1,
+            PARALLEL_HASH_THRESHOLD + 17,
+        ] {
+            let blob: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect();
+            let serial = BlobDigest::hash(&blob);
+            assert_eq!(serial, BlobDigest(*blake3::hash(&blob).as_bytes()));
+            assert_eq!(BlobDigest::hash_parallel(&blob), serial);
+        }
+    }
+
+    #[test]
+    fn check_blob_and_check_blob_parallel_reject_wrong_digests_above_threshold() {
+        let mut blob: Vec<u8> = (0..PARALLEL_HASH_THRESHOLD + 17)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+            .collect();
+        let entry = ManifestEntry {
+            blob_digest: BlobDigest::hash_parallel(&blob),
+            blob_len: blob.len() as u64,
+            range_version: 1,
+            start_height: 0,
+            end_height: 999,
+            end_hash: hash(999),
+            end_tree_sizes: TreeSizes::default(),
+            frontiers: Frontiers::default(),
+            subtree_roots: Vec::new(),
+            epoch_end: false,
+        };
+        assert_eq!(entry.check_blob(&blob), Ok(()));
+        assert_eq!(entry.check_blob_parallel(&blob), Ok(()));
+        assert_eq!(
+            entry.check_blob_parallel(&blob[1..]),
+            Err(BlobMismatch::Len { expected: blob.len() as u64, actual: (blob.len() - 1) as u64 })
+        );
+
+        let mid = blob.len() / 2;
+        blob[mid] ^= 0x01;
+        assert_eq!(entry.check_blob(&blob), Err(BlobMismatch::Digest));
+        assert_eq!(entry.check_blob_parallel(&blob), Err(BlobMismatch::Digest));
     }
 }

@@ -14,7 +14,7 @@ workspace = true
 test-utils = ["ztreamer-chain/test-utils"]
 
 [dependencies]
-blake3.workspace = true
+blake3 = { workspace = true, features = ["rayon"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 ed25519-zebra.workspace = true
 hex = "0.4"
