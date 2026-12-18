@@ -17,6 +17,7 @@ epk-shift = ["dep:pasta_curves"]
 test-utils = ["dep:serde_json", "dep:tracing", "dep:tracing-subscriber", "dep:zakura-test"]
 
 [dependencies]
+blake2b_simd = "1"
 pasta_curves = { workspace = true, optional = true }
 prost = "0.14.4"
 serde_json = { version = "1", optional = true }

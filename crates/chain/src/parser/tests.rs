@@ -5,13 +5,19 @@ use crate::{
     types::{CompactSaplingOutput, CompactShieldedAction},
 };
 use zakura_chain::{
-    block::{Block, Height},
+    amount,
+    block::{Block, Height, MAX_BLOCK_BYTES},
+    orchard,
     parameters::NetworkUpgrade,
+    sapling,
     serialization::{ZcashDeserialize as _, ZcashSerialize as _},
     transaction::{LockTime, Transaction},
+    transparent,
 };
 use zakura_test::vectors::{
-    BLOCK_MAINNET_949496_BYTES, BLOCK_MAINNET_1687106_BYTES, BLOCK_TESTNET_1842421_BYTES,
+    BLOCK_MAINNET_396_BYTES, BLOCK_MAINNET_347500_BYTES, BLOCK_MAINNET_419200_BYTES,
+    BLOCK_MAINNET_949496_BYTES, BLOCK_MAINNET_1687106_BYTES, BLOCK_MAINNET_1687121_BYTES,
+    BLOCK_TESTNET_1842421_BYTES, BLOCKS,
 };
 
 // Known-answer v7 vectors serialized by Zakura (`9dc9578e0`, `v7/tests/vectors.rs`).
@@ -632,4 +638,610 @@ fn reference(transaction: &Transaction, index: u64) -> CompactTransaction {
         orchard_actions: transaction.orchard_actions().map(action).collect(),
         ironwood_actions: transaction.ironwood_actions().map(action).collect(),
     }
+}
+
+#[test]
+fn single_pass_raw_and_zakura_parsers_match_reference_across_versions() {
+    let mut blocks: Vec<(&'static str, Vec<u8>)> = [
+        ("sprout-joinsplit", &*BLOCK_MAINNET_396_BYTES),
+        ("overwinter", &*BLOCK_MAINNET_347500_BYTES),
+        ("sapling", &*BLOCK_MAINNET_419200_BYTES),
+        ("shielded-coinbase", &*BLOCK_MAINNET_949496_BYTES),
+        ("nu5-v5", &*BLOCK_MAINNET_1687106_BYTES),
+        ("orchard", &*BLOCK_MAINNET_1687121_BYTES),
+        ("testnet-v5-orchard", &*BLOCK_TESTNET_1842421_BYTES),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name, bytes.clone()))
+    .collect();
+
+    // Synthetic v6 block carrying both Orchard and Ironwood actions.
+    let mut v6_block = Block::zcash_deserialize(BLOCK_TESTNET_1842421_BYTES.as_slice()).unwrap();
+    let shielded =
+        v6_block.transactions.iter().find_map(|tx| tx.orchard_shielded_data().cloned()).unwrap();
+    v6_block.transactions.push(std::sync::Arc::new(Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: Some(Box::new(shielded.clone())),
+        ironwood_shielded_data: Some(shielded),
+    }));
+    blocks.push(("synthetic-v6-orchard-ironwood", v6_block.zcash_serialize_to_vec().unwrap()));
+
+    // Synthetic v7 block carrying a v7 coinbase and v7 shielded transaction with fee.
+    let mut v7_block = Block::zcash_deserialize(BLOCK_MAINNET_1687106_BYTES.as_slice()).unwrap();
+    v7_block.transactions = vec![
+        std::sync::Arc::new(
+            Transaction::zcash_deserialize(decode_hex(ZAKURA_V7_COINBASE_HEX).as_slice()).unwrap(),
+        ),
+        std::sync::Arc::new(
+            Transaction::zcash_deserialize(decode_hex(ZAKURA_V7_SAPLING_HEX).as_slice()).unwrap(),
+        ),
+    ];
+    blocks.push(("synthetic-v7-coinbase-sapling", v7_block.zcash_serialize_to_vec().unwrap()));
+
+    for (name, encoded) in blocks {
+        let decoded = Block::zcash_deserialize(encoded.as_slice()).unwrap();
+        let height = decoded.coinbase_height().unwrap().0;
+        let expected_raw = RawIndexBlock::try_from(&decoded).unwrap();
+        let actual_raw = RawIndexBlock::from_bytes(encoded.clone()).unwrap();
+        assert_eq!(actual_raw, expected_raw, "{name}: RawIndexBlock::from_bytes mismatch");
+
+        let expected_parsed = parse_block(&expected_raw).unwrap();
+        let single_pass = parse_raw_block_at_height(&encoded, height).unwrap();
+        assert_eq!(
+            single_pass.block, expected_parsed,
+            "{name}: parse_raw_block_at_height mismatch"
+        );
+        assert_eq!(
+            single_pass.transaction_count,
+            decoded.transactions.len(),
+            "{name}: transaction_count mismatch"
+        );
+
+        let direct = parse_zakura_block(&decoded, height).unwrap();
+        assert_eq!(direct, expected_parsed, "{name}: parse_zakura_block mismatch");
+    }
+}
+
+#[test]
+fn parse_raw_block_at_height_rejects_wrong_height_and_trailing_bytes() {
+    let encoded = BLOCK_MAINNET_1687121_BYTES.as_slice();
+    let height = Block::zcash_deserialize(encoded).unwrap().coinbase_height().unwrap().0;
+
+    assert!(matches!(
+        parse_raw_block_at_height(encoded, height + 1),
+        Err(RawBlockParseError::Block(BlockAtHeightError::Height { expected, actual }))
+            if expected == height + 1 && actual == height
+    ));
+
+    let mut trailing = encoded.to_vec();
+    trailing.push(0x00);
+    assert!(matches!(
+        parse_raw_block_at_height(&trailing, height),
+        Err(RawBlockParseError::Parse(CompactParseError::Framing { .. }))
+    ));
+}
+
+#[test]
+fn all_zakura_vector_blocks_match_reference_parsers() {
+    let mut tested_blocks = 0usize;
+    let mut tested_txs = 0usize;
+
+    for encoded in BLOCKS.iter() {
+        let Ok(decoded) = Block::zcash_deserialize(*encoded) else {
+            continue;
+        };
+        let Some(height) = decoded.coinbase_height() else {
+            continue;
+        };
+        tested_blocks += 1;
+        tested_txs += decoded.transactions.len();
+
+        let expected_raw = RawIndexBlock::try_from(&decoded).unwrap();
+        let actual_raw = RawIndexBlock::from_bytes(encoded.to_vec()).unwrap();
+        assert_eq!(actual_raw, expected_raw, "height {}: RawIndexBlock mismatch", height.0);
+
+        let expected_parsed = parse_block(&expected_raw).unwrap();
+        let single_pass = parse_raw_block_at_height(encoded, height.0).unwrap();
+        assert_eq!(single_pass.block, expected_parsed, "height {}: raw parse mismatch", height.0);
+        assert_eq!(single_pass.transaction_count, decoded.transactions.len());
+
+        let direct = parse_zakura_block(&decoded, height.0).unwrap();
+        assert_eq!(direct, expected_parsed, "height {}: zakura parse mismatch", height.0);
+    }
+
+    assert!(tested_blocks > 50, "expected full zakura vector corpus, got {tested_blocks}");
+    assert!(tested_txs > 200, "expected hundreds of transactions, got {tested_txs}");
+}
+
+/// Extracts a real v5 Sapling bundle with both spends and outputs, plus synthetic spends-only and
+/// outputs-only variants derived from its wire encoding.
+fn sample_v5_sapling_variants() -> (
+    sapling::ShieldedData<sapling::SharedAnchor>,
+    sapling::ShieldedData<sapling::SharedAnchor>,
+    sapling::ShieldedData<sapling::SharedAnchor>,
+) {
+    let both = BLOCKS
+        .iter()
+        .filter_map(|bytes| Block::zcash_deserialize(*bytes).ok())
+        .flat_map(|block| block.transactions)
+        .find_map(|tx| match tx.as_ref() {
+            Transaction::V5 { sapling_shielded_data: Some(data), .. }
+                if data.spends().next().is_some() && data.outputs().next().is_some() =>
+            {
+                Some((**data).clone())
+            }
+            _ => None,
+        })
+        .expect("zakura vectors contain a v5 tx with Sapling spends and outputs");
+
+    let template = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(both.clone())),
+        orchard_shielded_data: None,
+    };
+    let wire = template.zcash_serialize_to_vec().unwrap();
+    // Header (20) + 0 inputs (1) + 0 outputs (1) = 22 bytes before Sapling bundle.
+    let mut reader = Reader::new(&wire[22..]);
+    let spend_count = reader.count().unwrap();
+    let spends_bytes = reader.take(spend_count * SAPLING_SPEND_PREFIX_BYTES).unwrap();
+    let output_count = reader.count().unwrap();
+    let outputs_bytes = reader.take(output_count * SAPLING_OUTPUT_PREFIX_BYTES).unwrap();
+    let value_balance = reader.take(8).unwrap();
+    let anchor = reader.take(32).unwrap();
+    let spend_proofs_and_sigs = reader.take(spend_count * (192 + 64)).unwrap();
+    let output_proofs = reader.take(output_count * 192).unwrap();
+    let binding_sig = reader.take(64).unwrap();
+    // Trailing 0x00 is nActionsOrchard.
+    assert_eq!(reader.take(1).unwrap(), &[0]);
+    reader.finish().unwrap();
+
+    // Build spends-only v5 transaction and deserialize back via Zakura.
+    let mut spends_only_wire = wire[..22].to_vec();
+    push_compact_size(&mut spends_only_wire, spend_count);
+    spends_only_wire.extend_from_slice(spends_bytes);
+    push_compact_size(&mut spends_only_wire, 0);
+    spends_only_wire.extend_from_slice(value_balance);
+    spends_only_wire.extend_from_slice(anchor);
+    spends_only_wire.extend_from_slice(spend_proofs_and_sigs);
+    spends_only_wire.extend_from_slice(binding_sig);
+    spends_only_wire.push(0); // nActionsOrchard = 0
+    let spends_only = match Transaction::zcash_deserialize(spends_only_wire.as_slice()).unwrap() {
+        Transaction::V5 { sapling_shielded_data: Some(data), .. } => *data,
+        _ => panic!("expected v5 sapling spends-only"),
+    };
+
+    // Build outputs-only v5 transaction and deserialize back via Zakura.
+    let mut outputs_only_wire = wire[..22].to_vec();
+    push_compact_size(&mut outputs_only_wire, 0);
+    push_compact_size(&mut outputs_only_wire, output_count);
+    outputs_only_wire.extend_from_slice(outputs_bytes);
+    outputs_only_wire.extend_from_slice(value_balance);
+    outputs_only_wire.extend_from_slice(output_proofs);
+    outputs_only_wire.extend_from_slice(binding_sig);
+    outputs_only_wire.push(0); // nActionsOrchard = 0
+    let outputs_only = match Transaction::zcash_deserialize(outputs_only_wire.as_slice()).unwrap() {
+        Transaction::V5 { sapling_shielded_data: Some(data), .. } => *data,
+        _ => panic!("expected v5 sapling outputs-only"),
+    };
+
+    (both, spends_only, outputs_only)
+}
+
+fn sample_transparent_parts() -> (Vec<transparent::Input>, Vec<transparent::Output>) {
+    BLOCKS
+        .iter()
+        .filter_map(|bytes| Block::zcash_deserialize(*bytes).ok())
+        .flat_map(|block| block.transactions)
+        .find_map(|tx| {
+            if !tx.is_coinbase() && !tx.inputs().is_empty() && !tx.outputs().is_empty() {
+                Some((tx.inputs().to_vec(), tx.outputs().to_vec()))
+            } else {
+                None
+            }
+        })
+        .expect("zakura vectors contain a non-coinbase transparent tx")
+}
+
+#[test]
+fn v5_and_v6_zip244_differential_matrix_matches_zakura() {
+    let (sapling_both, sapling_spends_only, sapling_outputs_only) = sample_v5_sapling_variants();
+    let (t_inputs, t_outputs) = sample_transparent_parts();
+    let orchard_base = sample_orchard_tx().orchard_shielded_data().unwrap().clone();
+
+    // Distinct Ironwood bundles: one without and one with ENABLE_CROSS_ADDRESS.
+    let mut ironwood_plain = orchard_base.clone();
+    ironwood_plain.value_balance = amount::Amount::try_from(-12_345_i64).unwrap();
+    let mut ironwood_cross = ironwood_plain.clone();
+    ironwood_cross.flags |= orchard::Flags::ENABLE_CROSS_ADDRESS;
+
+    let sapling_choices: &[(&str, Option<&sapling::ShieldedData<sapling::SharedAnchor>>)] = &[
+        ("none", None),
+        ("both", Some(&sapling_both)),
+        ("spends", Some(&sapling_spends_only)),
+        ("outputs", Some(&sapling_outputs_only)),
+    ];
+    let orchard_choices: &[(&str, Option<&orchard::ShieldedData>)] =
+        &[("none", None), ("some", Some(&orchard_base))];
+    let ironwood_choices: &[(&str, Option<&orchard::ShieldedData>)] =
+        &[("none", None), ("plain", Some(&ironwood_plain)), ("cross", Some(&ironwood_cross))];
+    let transparent_choices: &[(&str, &[transparent::Input], &[transparent::Output])] = &[
+        ("none", &[], &[]),
+        ("both", &t_inputs, &t_outputs),
+        ("inputs", &t_inputs, &[]),
+        ("outputs", &[], &t_outputs),
+    ];
+    let header_choices =
+        [(LockTime::unlocked(), Height(0)), (LockTime::Height(Height(500_000)), Height(2_500_000))];
+
+    let mut checked = 0usize;
+    for &(lock_time, expiry_height) in &header_choices {
+        for &(t_name, inputs, outputs) in transparent_choices {
+            for &(s_name, sapling) in sapling_choices {
+                for &(o_name, orchard) in orchard_choices {
+                    // v5 combinations.
+                    let v5_tx = Transaction::V5 {
+                        network_upgrade: NetworkUpgrade::Nu5,
+                        lock_time,
+                        expiry_height,
+                        inputs: inputs.to_vec(),
+                        outputs: outputs.to_vec(),
+                        sapling_shielded_data: sapling.cloned().map(Box::new),
+                        orchard_shielded_data: orchard.cloned().map(Box::new),
+                    };
+                    let v5_bytes = v5_tx.zcash_serialize_to_vec().unwrap();
+                    let v5_decoded = Transaction::zcash_deserialize(v5_bytes.as_slice()).unwrap();
+                    let actual_txid = txid::txid_from_slice(&v5_bytes).unwrap();
+                    assert_eq!(
+                        actual_txid,
+                        v5_decoded.hash(),
+                        "v5 txid mismatch: t={t_name} s={s_name} o={o_name}"
+                    );
+                    assert_eq!(
+                        parse_transaction(&v5_bytes, actual_txid, 1).unwrap(),
+                        reference(&v5_decoded, 1),
+                        "v5 compact mismatch: t={t_name} s={s_name} o={o_name}"
+                    );
+                    checked += 1;
+
+                    // v6 combinations (including transparent-only, Sapling-only, Orchard-only,
+                    // Ironwood-only, and Sapling+Orchard+Ironwood with and without cross-address).
+                    for &(i_name, ironwood) in ironwood_choices {
+                        let v6_tx = Transaction::V6 {
+                            network_upgrade: NetworkUpgrade::Nu6_3,
+                            lock_time,
+                            expiry_height,
+                            inputs: inputs.to_vec(),
+                            outputs: outputs.to_vec(),
+                            sapling_shielded_data: sapling.cloned().map(Box::new),
+                            orchard_shielded_data: orchard.cloned().map(Box::new),
+                            ironwood_shielded_data: ironwood.cloned(),
+                        };
+                        let v6_bytes = v6_tx.zcash_serialize_to_vec().unwrap();
+                        let v6_decoded =
+                            Transaction::zcash_deserialize(v6_bytes.as_slice()).unwrap();
+                        let actual_txid = txid::txid_from_slice(&v6_bytes).unwrap();
+                        assert_eq!(
+                            actual_txid,
+                            v6_decoded.hash(),
+                            "v6 txid mismatch: t={t_name} s={s_name} o={o_name} i={i_name}"
+                        );
+                        assert_eq!(
+                            parse_transaction(&v6_bytes, actual_txid, 1).unwrap(),
+                            reference(&v6_decoded, 1),
+                            "v6 compact mismatch: t={t_name} s={s_name} o={o_name} i={i_name}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 4 * 4 * 2 * (1 + 3));
+
+    // Ironwood ENABLE_CROSS_ADDRESS flag changes the v6 txid and matches Zakura.
+    let v6_plain = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(10),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(ironwood_plain),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let v6_cross = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(10),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(ironwood_cross),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let plain_id = txid::txid_from_slice(&v6_plain).unwrap();
+    let cross_id = txid::txid_from_slice(&v6_cross).unwrap();
+    assert_eq!(plain_id, Transaction::zcash_deserialize(v6_plain.as_slice()).unwrap().hash());
+    assert_eq!(cross_id, Transaction::zcash_deserialize(v6_cross.as_slice()).unwrap().hash());
+    assert_ne!(plain_id, cross_id);
+}
+
+#[test]
+fn v6_txid_is_anchor_invariant_while_v5_txid_is_anchor_sensitive() {
+    let (sapling_both, _, _) = sample_v5_sapling_variants();
+    let orchard_a = sample_orchard_tx().orchard_shielded_data().unwrap().clone();
+    let alt_orchard_anchor = orchard::tree::Root::try_from([0x07; 32]).unwrap();
+    assert_ne!(orchard_a.shared_anchor, alt_orchard_anchor);
+    let mut orchard_b = orchard_a.clone();
+    orchard_b.shared_anchor = alt_orchard_anchor;
+
+    // Build a Sapling bundle with a different valid shared anchor by replacing the 32-byte anchor
+    // on the wire and deserializing via Zakura.
+    let alt_sapling_anchor: [u8; 32] = sapling::tree::NoteCommitmentTree::default().root().into();
+    let orig_sapling_anchor: [u8; 32] = sapling_both.shared_anchor().unwrap().into();
+    assert_ne!(orig_sapling_anchor, alt_sapling_anchor);
+    let mut sapling_tx_wire = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_both.clone())),
+        orchard_shielded_data: None,
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let anchor_pos = sapling_tx_wire
+        .windows(32)
+        .position(|w| w == orig_sapling_anchor)
+        .expect("sapling anchor present in wire bytes");
+    sapling_tx_wire[anchor_pos..anchor_pos + 32].copy_from_slice(&alt_sapling_anchor);
+    let sapling_alt = match Transaction::zcash_deserialize(sapling_tx_wire.as_slice()).unwrap() {
+        Transaction::V5 { sapling_shielded_data: Some(data), .. } => *data,
+        _ => panic!("expected v5 sapling"),
+    };
+
+    // v5: changing either Sapling anchor or Orchard anchor changes txid.
+    let v5_base = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_both.clone())),
+        orchard_shielded_data: Some(Box::new(orchard_a.clone())),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let v5_sapling_mut = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_alt.clone())),
+        orchard_shielded_data: Some(Box::new(orchard_a.clone())),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let v5_orchard_mut = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_both.clone())),
+        orchard_shielded_data: Some(Box::new(orchard_b.clone())),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+
+    let v5_base_id = txid::txid_from_slice(&v5_base).unwrap();
+    let v5_sapling_id = txid::txid_from_slice(&v5_sapling_mut).unwrap();
+    let v5_orchard_id = txid::txid_from_slice(&v5_orchard_mut).unwrap();
+    assert_eq!(v5_base_id, Transaction::zcash_deserialize(v5_base.as_slice()).unwrap().hash());
+    assert_eq!(
+        v5_sapling_id,
+        Transaction::zcash_deserialize(v5_sapling_mut.as_slice()).unwrap().hash()
+    );
+    assert_eq!(
+        v5_orchard_id,
+        Transaction::zcash_deserialize(v5_orchard_mut.as_slice()).unwrap().hash()
+    );
+    assert_ne!(v5_base_id, v5_sapling_id);
+    assert_ne!(v5_base_id, v5_orchard_id);
+
+    // v6: changing Sapling, Orchard, or Ironwood anchor leaves txid identical.
+    let v6_base = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_both)),
+        orchard_shielded_data: Some(Box::new(orchard_a.clone())),
+        ironwood_shielded_data: Some(orchard_a),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    let v6_all_anchors_mut = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: Some(Box::new(sapling_alt)),
+        orchard_shielded_data: Some(Box::new(orchard_b.clone())),
+        ironwood_shielded_data: Some(orchard_b),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+
+    let v6_base_id = txid::txid_from_slice(&v6_base).unwrap();
+    let v6_mut_id = txid::txid_from_slice(&v6_all_anchors_mut).unwrap();
+    assert_eq!(v6_base_id, Transaction::zcash_deserialize(v6_base.as_slice()).unwrap().hash());
+    assert_eq!(
+        v6_mut_id,
+        Transaction::zcash_deserialize(v6_all_anchors_mut.as_slice()).unwrap().hash()
+    );
+    assert_eq!(v6_base_id, v6_mut_id);
+}
+
+#[test]
+fn raw_block_structural_validation_matches_zakura_rejections() {
+    let encoded = BLOCK_MAINNET_1687121_BYTES.as_slice();
+    let decoded = Block::zcash_deserialize(encoded).unwrap();
+    let height = decoded.coinbase_height().unwrap().0;
+
+    // 1. Mismatched header and shorter slice in parse_raw_block_with_header returns error, no panic.
+    let header = parse_block_header(encoded).unwrap();
+    assert!(matches!(
+        parse_raw_block_with_header(&encoded[..HEADER_PREFIX_BYTES], &header, height),
+        Err(RawBlockParseError::Parse(CompactParseError::Framing {
+            source: TransactionParseError::Truncated { .. },
+            ..
+        }))
+    ));
+
+    // 2. Oversized block (> MAX_BLOCK_BYTES) rejected before parsing.
+    let mut oversized = encoded.to_vec();
+    oversized.resize(MAX_BLOCK_BYTES as usize + 1, 0);
+    assert!(parse_block_header(&oversized).is_err());
+    assert!(RawIndexBlock::from_bytes(oversized.clone()).is_err());
+    assert!(parse_raw_block_at_height(&oversized, height).is_err());
+    assert!(parse_raw_block_with_header(&oversized, &header, height).is_err());
+
+    // 3. Equihash solution lengths other than 36 or 1344 are rejected.
+    for bad_len in [0usize, 35, 37, 1_343] {
+        let mut block = Vec::new();
+        block.extend_from_slice(&encoded[..HEADER_PREFIX_BYTES]);
+        push_compact_size(&mut block, bad_len);
+        block.extend(std::iter::repeat_n(0u8, bad_len));
+        block.extend_from_slice(&encoded[header.transactions_offset - 1..]);
+        assert!(Block::zcash_deserialize(block.as_slice()).is_err(), "len={bad_len}");
+        assert!(parse_block_header(&block).is_err(), "len={bad_len}");
+        assert!(RawIndexBlock::from_bytes(block.clone()).is_err(), "len={bad_len}");
+        assert!(parse_raw_block_at_height(&block, height).is_err(), "len={bad_len}");
+    }
+
+    // 4. Non-coinbase v4 with 0 Sapling spends & 0 outputs and non-zero value_balance is rejected.
+    let mut bad_v4 = Vec::new();
+    bad_v4.extend_from_slice(&(4u32 | (1 << 31)).to_le_bytes());
+    bad_v4.extend_from_slice(&SAPLING_GROUP_ID.to_le_bytes());
+    bad_v4.push(0); // 0 inputs
+    bad_v4.push(0); // 0 outputs
+    bad_v4.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+    bad_v4.extend_from_slice(&0u32.to_le_bytes()); // expiry_height
+    bad_v4.extend_from_slice(&1i64.to_le_bytes()); // non-zero value_balance
+    bad_v4.push(0); // 0 spends
+    bad_v4.push(0); // 0 outputs
+    bad_v4.push(0); // 0 joinsplits
+    assert!(Transaction::zcash_deserialize(bad_v4.as_slice()).is_err());
+    assert!(parse_transaction(&bad_v4, transaction::Hash([0; 32]), 1).is_err());
+    assert!(txid::txid_from_slice(&bad_v4).is_err());
+
+    // 5. v5 with unknown or pre-NU5 consensus branch ID is rejected on both paths.
+    let v5_orchard = sample_orchard_tx().zcash_serialize_to_vec().unwrap();
+    for bad_branch in [0xdead_beef_u32, 0xe9ff_75a6_u32] {
+        let mut mutated = v5_orchard.clone();
+        mutated[8..12].copy_from_slice(&bad_branch.to_le_bytes());
+        assert!(Transaction::zcash_deserialize(mutated.as_slice()).is_err());
+        assert!(parse_transaction(&mutated, transaction::Hash([0; 32]), 1).is_err());
+        assert!(txid::txid_from_slice(&mutated).is_err());
+    }
+
+    // 6. v6 with pre-NU6.3 (NU5) or unknown consensus branch ID is rejected on both paths.
+    let orchard_data = sample_orchard_tx().orchard_shielded_data().unwrap().clone();
+    let v6_orchard = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: Some(Box::new(orchard_data.clone())),
+        ironwood_shielded_data: None,
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    for bad_branch in [0xdead_beef_u32, 0xc2d6_d0b4_u32] {
+        let mut mutated = v6_orchard.clone();
+        mutated[8..12].copy_from_slice(&bad_branch.to_le_bytes());
+        assert!(Transaction::zcash_deserialize(mutated.as_slice()).is_err());
+        assert!(parse_transaction(&mutated, transaction::Hash([0; 32]), 1).is_err());
+        assert!(txid::txid_from_slice(&mutated).is_err());
+    }
+
+    // 7. Orchard reserved flags (including cross-address bit 0x04) and Ironwood reserved bit 0x08
+    //    are rejected on both paths.
+    let action_count = orchard_data.actions.len();
+    // Header (20) + t_in(1) + t_out(1) + s_spend(1) + s_out(1) + o_count(1) + actions
+    let flags_offset = 25 + action_count * ORCHARD_ACTION_BYTES;
+    let mut bad_orchard_flags = v6_orchard.clone();
+    bad_orchard_flags[flags_offset] |= orchard::Flags::ENABLE_CROSS_ADDRESS.bits();
+    assert!(Transaction::zcash_deserialize(bad_orchard_flags.as_slice()).is_err());
+    assert!(parse_transaction(&bad_orchard_flags, transaction::Hash([0; 32]), 1).is_err());
+    assert!(txid::txid_from_slice(&bad_orchard_flags).is_err());
+
+    let v6_ironwood = Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(orchard_data),
+    }
+    .zcash_serialize_to_vec()
+    .unwrap();
+    // Extra 1 byte for nActionsOrchard = 0 before Ironwood bundle.
+    let ironwood_flags_offset = 26 + action_count * ORCHARD_ACTION_BYTES;
+    let mut bad_ironwood_flags = v6_ironwood;
+    bad_ironwood_flags[ironwood_flags_offset] |= 0x08;
+    assert!(Transaction::zcash_deserialize(bad_ironwood_flags.as_slice()).is_err());
+    assert!(parse_transaction(&bad_ironwood_flags, transaction::Hash([0; 32]), 1).is_err());
+    assert!(txid::txid_from_slice(&bad_ironwood_flags).is_err());
+
+    // 8. Non-canonical Orchard Halo2 proof length is rejected on both paths.
+    let proof_len_offset = flags_offset + 1 + 8 + 32;
+    let mut bad_proof_len = v6_orchard[..proof_len_offset].to_vec();
+    let canonical_proof = reader::expected_orchard_proof_size(action_count).unwrap();
+    let wrong_proof = canonical_proof + 1;
+    push_compact_size(&mut bad_proof_len, wrong_proof);
+    bad_proof_len.extend(std::iter::repeat_n(0u8, wrong_proof));
+    bad_proof_len.extend(std::iter::repeat_n(0u8, action_count * 64 + 64));
+    bad_proof_len.push(0); // nActionsIronwood = 0
+    assert!(Transaction::zcash_deserialize(bad_proof_len.as_slice()).is_err());
+    assert!(parse_transaction(&bad_proof_len, transaction::Hash([0; 32]), 1).is_err());
+    assert!(txid::txid_from_slice(&bad_proof_len).is_err());
+
+    // 9. Malformed non-shielded v7 transaction in a block is rejected by BOTH RawIndexBlock and
+    //    parse_raw_block_at_height (via Zakura fallback even when non-shielded).
+    let bad_non_shielded_v7 = encode_v7_tx(&[], &[], &[]); // bogus branch ID 0x1234_5678
+    assert!(Transaction::zcash_deserialize(bad_non_shielded_v7.as_slice()).is_err());
+    let coinbase_bytes = decoded.transactions[0].zcash_serialize_to_vec().unwrap();
+    let mut bad_v7_block = Vec::new();
+    // Keep real header bytes up to transaction count.
+    let tx_count_offset = header.transactions_offset - compact_size_len(decoded.transactions.len());
+    bad_v7_block.extend_from_slice(&encoded[..tx_count_offset]);
+    push_compact_size(&mut bad_v7_block, 2);
+    bad_v7_block.extend_from_slice(&coinbase_bytes);
+    bad_v7_block.extend_from_slice(&bad_non_shielded_v7);
+    assert!(Block::zcash_deserialize(bad_v7_block.as_slice()).is_err());
+    assert!(RawIndexBlock::from_bytes(bad_v7_block.clone()).is_err());
+    assert!(parse_raw_block_at_height(&bad_v7_block, height).is_err());
 }

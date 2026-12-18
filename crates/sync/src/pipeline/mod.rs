@@ -19,7 +19,7 @@ use flow_control::{ReadAheadReceiver, ReadAheadSender};
 use zakura_chain::block::{self, Height};
 
 use ztreamer_chain::{
-    parser::CompactParseError,
+    parser::{CompactParseError, RawBlockParseError},
     types::{BlockAtHeightError, RawBlockError},
 };
 use ztreamer_index::{
@@ -202,6 +202,15 @@ impl From<BlockAtHeightError> for PipelineError {
             BlockAtHeightError::Height { expected, actual } => {
                 Self::SourceGap { expected, actual: Some(actual) }
             }
+        }
+    }
+}
+
+impl From<RawBlockParseError> for PipelineError {
+    fn from(error: RawBlockParseError) -> Self {
+        match error {
+            RawBlockParseError::Block(error) => error.into(),
+            RawBlockParseError::Parse(error) => error.into(),
         }
     }
 }

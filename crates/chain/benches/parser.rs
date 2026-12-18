@@ -18,7 +18,7 @@ fn corpus() -> Vec<(&'static str, RawIndexBlock)> {
         ("shielded-coinbase", &*BLOCK_MAINNET_949496_BYTES),
         ("nu5-v5", &*BLOCK_MAINNET_1687106_BYTES),
         ("orchard", &*BLOCK_MAINNET_1687121_BYTES),
-        ("v6-ironwood", &*BLOCK_TESTNET_1842421_BYTES),
+        ("testnet-v5-orchard", &*BLOCK_TESTNET_1842421_BYTES),
     ]
     .into_iter()
     .map(|(name, encoded_block)| (name, RawIndexBlock::from_bytes(encoded_block.to_vec()).unwrap()))

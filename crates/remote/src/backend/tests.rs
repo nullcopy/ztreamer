@@ -163,13 +163,15 @@ async fn block_at_height_parses_the_raw_answer() {
 
 #[tokio::test]
 async fn transaction_parses_the_verbose_answer() {
-    let coinbase = block_1().transactions[0].clone();
+    let block = block_1();
+    let coinbase = block.transactions[0].clone();
+    let block_hash = block.hash();
     let id = coinbase.hash();
     let mined = Arc::new(AtomicBool::new(true));
     let in_chain = mined.clone();
     let mock = mainnet(1, move |_, _| {
         let height = in_chain.load(Ordering::SeqCst).then_some(block::Height(1));
-        Reply::Result(transaction_object(&coinbase, height))
+        Reply::Result(transaction_object(&coinbase, height, height.map(|_| block_hash)))
     })
     .await;
     let backend = backend(&mock).await;
@@ -188,22 +190,24 @@ async fn transaction_parses_the_verbose_answer() {
 #[tokio::test]
 async fn raw_transaction_verifies_bytes_and_rejects_mismatches_trailing_and_oversize() {
     let block = block_1();
+    let block_hash = block.hash();
     let coinbase = block.transactions[0].clone();
     let id = coinbase.hash();
-    let valid_object = transaction_object(&coinbase, Some(block::Height(1)));
+    let valid_object = transaction_object(&coinbase, Some(block::Height(1)), Some(block_hash));
     let expected_bytes = hex::decode(valid_object["hex"].as_str().unwrap()).unwrap();
 
-    // Happy path returns verified raw bytes and height; mismatched txid is refused.
+    // Happy path returns verified raw bytes, height, and block hash; mismatched txid is refused.
     let valid_mock = mainnet(1, move |_, _| Reply::Result(valid_object.clone())).await;
     let valid_backend = backend(&valid_mock).await;
     let found = valid_backend.raw_transaction(id).await.unwrap().unwrap();
     assert_eq!(found.height, block::Height(1));
+    assert_eq!(found.block_hash, Some(block_hash));
     assert_eq!(found.data, expected_bytes);
     let wrong_id = valid_backend.raw_transaction(transaction::Hash([1; 32])).await.unwrap_err();
     assert!(matches!(&wrong_id, BackendError::Unexpected(_)), "{wrong_id}");
 
     // Trailing bytes after a valid transaction are refused.
-    let mut trailing = transaction_object(&coinbase, Some(block::Height(1)));
+    let mut trailing = transaction_object(&coinbase, Some(block::Height(1)), Some(block_hash));
     let hex_with_trailing = format!("{}deadbeef", trailing["hex"].as_str().unwrap());
     trailing["hex"] = Value::String(hex_with_trailing);
     let trailing_mock = mainnet(1, move |_, _| Reply::Result(trailing.clone())).await;
@@ -212,7 +216,7 @@ async fn raw_transaction_verifies_bytes_and_rejects_mismatches_trailing_and_over
     assert!(matches!(&error, BackendError::Unexpected(msg) if msg.contains("trailing")), "{error}");
 
     // Oversized payloads (> 2,000,000 bytes) are rejected before decoding.
-    let mut oversized = transaction_object(&coinbase, Some(block::Height(1)));
+    let mut oversized = transaction_object(&coinbase, Some(block::Height(1)), Some(block_hash));
     oversized["hex"] = Value::String("00".repeat(2_000_001));
     let oversized_mock = mainnet(1, move |_, _| Reply::Result(oversized.clone())).await;
     let oversized_backend = backend(&oversized_mock).await;
@@ -223,16 +227,77 @@ async fn raw_transaction_verifies_bytes_and_rejects_mismatches_trailing_and_over
     );
 }
 
+#[tokio::test]
+async fn verbose_fixture_mempool_and_sidechain_work_through_transaction_and_raw_transaction() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../tests/vectors/getrawtransaction_verbose.json"))
+            .unwrap();
+    let txid: transaction::Hash =
+        "603df6640eade811df35190e544560531b9e4fbe3e13e423a191fa5598b2a0ea".parse().unwrap();
+    let expected_block_hash: block::Hash =
+        "00000000007bacdb373ca240dc6f044f0a816a407bc1924f82a2d84ebfa6103f".parse().unwrap();
+    let expected_bytes = hex::decode(fixture["hex"].as_str().unwrap()).unwrap();
+
+    // Real captured mined verbose fixture decodes through both `transaction` and `raw_transaction`.
+    let mined_reply = fixture.clone();
+    let mined_mock = mainnet(2_222_000, move |_, _| Reply::Result(mined_reply.clone())).await;
+    let mined_backend = backend(&mined_mock).await;
+
+    let typed = mined_backend.transaction(txid).await.unwrap().unwrap();
+    assert_eq!(typed.height, block::Height(2_222_000));
+    assert_eq!(typed.transaction.hash(), txid);
+
+    let raw = mined_backend.raw_transaction(txid).await.unwrap().unwrap();
+    assert_eq!(raw.height, block::Height(2_222_000));
+    assert_eq!(raw.block_hash, Some(expected_block_hash));
+    assert_eq!(raw.data, expected_bytes);
+
+    // Mempool response (no height, no blockhash) yields None on both methods.
+    let mut mempool = fixture.clone();
+    mempool.as_object_mut().unwrap().remove("height");
+    mempool.as_object_mut().unwrap().remove("blockhash");
+    let mempool_mock = mainnet(2_222_000, move |_, _| Reply::Result(mempool.clone())).await;
+    let mempool_backend = backend(&mempool_mock).await;
+    assert!(mempool_backend.transaction(txid).await.unwrap().is_none());
+    assert!(mempool_backend.raw_transaction(txid).await.unwrap().is_none());
+
+    // Side-chain response (`height: -1` with a valid `blockhash`) yields None on both methods.
+    let mut sidechain = fixture.clone();
+    sidechain["height"] = json!(-1);
+    let sidechain_mock = mainnet(2_222_000, move |_, _| Reply::Result(sidechain.clone())).await;
+    let sidechain_backend = backend(&sidechain_mock).await;
+    assert!(sidechain_backend.transaction(txid).await.unwrap().is_none());
+    assert!(sidechain_backend.raw_transaction(txid).await.unwrap().is_none());
+
+    // Malformed `blockhash` is rejected as Unexpected on both methods.
+    let mut malformed = fixture;
+    malformed["blockhash"] = json!("not-valid-hex");
+    let malformed_mock = mainnet(2_222_000, move |_, _| Reply::Result(malformed.clone())).await;
+    let malformed_backend = backend(&malformed_mock).await;
+    assert!(matches!(
+        malformed_backend.transaction(txid).await.unwrap_err(),
+        BackendError::Unexpected(_)
+    ));
+    assert!(matches!(
+        malformed_backend.raw_transaction(txid).await.unwrap_err(),
+        BackendError::Unexpected(_)
+    ));
+}
+
 /// The verbose `getrawtransaction` answer for `transaction`, mined at `height` or in the
 /// mempool.
-fn transaction_object(transaction: &Arc<Transaction>, height: Option<block::Height>) -> Value {
+fn transaction_object(
+    transaction: &Arc<Transaction>,
+    height: Option<block::Height>,
+    block_hash: Option<block::Hash>,
+) -> Value {
     serde_json::to_value(TransactionObject::from_transaction(
         transaction.clone(),
         height,
         height.map(|_| 1),
         &Network::Mainnet,
         None,
-        None,
+        block_hash,
         Some(height.is_some()),
         transaction.hash(),
     ))
@@ -422,8 +487,9 @@ async fn address_reads_parse_each_answer() {
 #[tokio::test]
 async fn mempool_caches_and_skips_what_is_not_pending() {
     let block = block_1();
-    let mined: Block = BLOCK_MAINNET_2_BYTES.zcash_deserialize_into().unwrap();
-    let (pending, mined) = (block.transactions[0].clone(), mined.transactions[0].clone());
+    let mined_block: Block = BLOCK_MAINNET_2_BYTES.zcash_deserialize_into().unwrap();
+    let mined_block_hash = mined_block.hash();
+    let (pending, mined) = (block.transactions[0].clone(), mined_block.transactions[0].clone());
     let (pending_id, mined_id) = (pending.hash(), mined.hash());
     let (gone, failing) = (transaction::Hash([1; 32]), transaction::Hash([2; 32]));
     let mock = mainnet(1, move |method, params| {
@@ -432,10 +498,14 @@ async fn mempool_caches_and_skips_what_is_not_pending() {
             "getrawmempool" => {
                 Reply::Result(json!([pending_id, mined_id, gone, failing].map(|id| id.to_string())))
             }
-            _ if id == pending_id.to_string() => Reply::Result(transaction_object(&pending, None)),
-            _ if id == mined_id.to_string() => {
-                Reply::Result(transaction_object(&mined, Some(block::Height(2))))
+            _ if id == pending_id.to_string() => {
+                Reply::Result(transaction_object(&pending, None, None))
             }
+            _ if id == mined_id.to_string() => Reply::Result(transaction_object(
+                &mined,
+                Some(block::Height(2)),
+                Some(mined_block_hash),
+            )),
             _ if id == failing.to_string() => Reply::Close,
             _ => Reply::Error { code: RpcCode::INVALID_ADDRESS_OR_KEY, message: "not found" },
         }
@@ -468,7 +538,7 @@ async fn mempool_cache_keeps_only_the_listed_ids() {
             Reply::Result(json!([id.to_string()]))
         }
         "getrawmempool" => Reply::Result(json!([])),
-        _ => Reply::Result(transaction_object(&pending, None)),
+        _ => Reply::Result(transaction_object(&pending, None, None)),
     })
     .await;
     let backend = backend(&mock).await;

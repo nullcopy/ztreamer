@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, num::NonZeroUsize, ops::RangeInclusive, panic, time::Instant};
 
-use crate::{Method, RpcError, ZakuraClient};
+use crate::{Method, RpcError, ZakuraClient, methods::decode_hex_rpc};
 use tokio::{
     runtime::Handle,
     task::{JoinError, JoinHandle},
@@ -11,7 +11,10 @@ use tracing::Instrument;
 use zakura_chain::block::{self, Height};
 use zakura_state::HashOrHeight;
 
-use ztreamer_chain::{parser::parse_block, types::RawIndexBlock};
+use ztreamer_chain::{
+    parser::{parse_block_header, parse_raw_block_with_header},
+    types::BlockAtHeightError,
+};
 use ztreamer_index::index::SEAL_DEPTH;
 use ztreamer_sync::pipeline::{FinalizedBlockSource, PipelineError, SegmentSender, WorkerStats};
 
@@ -139,12 +142,12 @@ impl FinalizedBlockSource for RemoteTailSource {
             }
 
             let started = Instant::now();
-            let block = RawIndexBlock::from_bytes_at_height(bytes, height)?;
-            let required = block
-                .txids
-                .len()
+            let header = parse_block_header(&bytes)
+                .map_err(|source| BlockAtHeightError::Decode { height, source })?;
+            let required = header
+                .transaction_count
                 .checked_mul(32)
-                .and_then(|txids| txids.checked_add(block.bytes.len()))
+                .and_then(|txids| txids.checked_add(bytes.len()))
                 .ok_or(PipelineError::SourceSize { height })?;
             if required > max_source_bytes {
                 return Err(PipelineError::BlockExceedsByteLimit {
@@ -153,15 +156,15 @@ impl FinalizedBlockSource for RemoteTailSource {
                     limit: max_source_bytes,
                 });
             }
-            if height == end && expected_end_hash.is_some_and(|hash| hash != block.hash) {
+            if height == end && expected_end_hash.is_some_and(|hash| hash != header.hash) {
                 return Err(PipelineError::SourceChanged);
             }
-            let parsed = parse_block(&block);
+            let parsed = parse_raw_block_with_header(&bytes, &header, height);
             stats.parse += started.elapsed();
             let parsed = parsed?;
             stats.blocks += 1;
-            stats.transactions += block.txids.len() as u64;
-            stats.bytes += block.bytes.len() as u64;
+            stats.transactions += header.transaction_count as u64;
+            stats.bytes += bytes.len() as u64;
 
             let started = Instant::now();
             let sent = parsed_tx.send(parsed);
@@ -185,8 +188,9 @@ struct BlockRequests<'a> {
     pending: VecDeque<(u32, BlockRequest)>,
 }
 
-/// One `getblock` request on the runtime: the serialized block, or the error of the node.
-type BlockRequest = JoinHandle<Result<Vec<u8>, RpcError>>;
+/// One `getblock` request on the runtime: the raw hex string, or the error of the node.
+/// Hex decoding runs on the blocking pipeline worker thread in [`BlockRequests::block`].
+type BlockRequest = JoinHandle<Result<String, RpcError>>;
 
 impl<'a> BlockRequests<'a> {
     fn new(source: &'a RemoteTailSource, heights: RangeInclusive<u32>) -> Self {
@@ -201,12 +205,8 @@ impl<'a> BlockRequests<'a> {
         {
             let node = self.source.node.clone();
             let request = self.source.runtime.spawn(
-                async move {
-                    node.get_block_raw(HashOrHeight::Height(Height(height)))
-                        .await
-                        .map(|bytes| bytes.0)
-                }
-                .in_current_span(),
+                async move { node.get_block_hex(HashOrHeight::Height(Height(height))).await }
+                    .in_current_span(),
             );
             self.pending.push_back((height, request));
         }
@@ -217,10 +217,11 @@ impl<'a> BlockRequests<'a> {
     fn block(
         &self,
         height: u32,
-        result: Result<Result<Vec<u8>, RpcError>, JoinError>,
+        result: Result<Result<String, RpcError>, JoinError>,
     ) -> Result<Vec<u8>, PipelineError> {
         match result {
-            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Ok(hex)) => decode_hex_rpc(Method::GetBlock, &hex)
+                .map_err(|error| PipelineError::Remote(error.into())),
             Ok(Err(error)) if error.is_block_not_found() => {
                 Err(PipelineError::SourceGap { expected: height, actual: None })
             }
