@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use crate::{RpcError, ZakuraClient};
 use zakura_chain::{amount::Amount, parameters::Network, transparent};
 use zakura_rpc::{
-    client::{GetAddressBalanceRequest, Utxo},
-    methods::UtxoAddress,
+    client::{GetAddressBalanceRequest, GetAddressTxIdsRequest, Utxo},
+    methods::{GetAddressUtxosRequest, UtxoAddress},
 };
 use ztreamer_backend::{AddressUtxo, AddressUtxoOutput, BackendError, PqLock, TransparentAddress};
 
@@ -22,9 +22,19 @@ const PROBE_LOCK: PqLock = PqLock { format: 0, scheme: 1, commitment: [0; 32] };
 /// A non-retryable JSON-RPC error response indicates the node does not support PQ address lookups
 /// and resolves to `Ok(false)`. Transport, warm-up, and decode failures propagate to the caller.
 pub(crate) async fn probe(node: &ZakuraClient, network: &Network) -> Result<bool, RpcError> {
-    let probe = TransparentAddress::pq(network, PROBE_LOCK);
-    match node.get_address_balance(&GetAddressBalanceRequest::new(vec![probe.to_string()])).await {
-        Ok(_) => Ok(true),
+    let addresses = vec![TransparentAddress::pq(network, PROBE_LOCK).to_string()];
+    // Each pair of gRPC methods uses a distinct Zakura RPC. A listener may expose only
+    // a subset. Bound the history probe to one height, even on a long-running chain.
+    let result = async {
+        node.get_address_balance(&GetAddressBalanceRequest::new(addresses.clone())).await?;
+        node.get_address_tx_ids(&GetAddressTxIdsRequest::new(addresses.clone(), Some(1), Some(1)))
+            .await?;
+        node.get_address_utxos(&GetAddressUtxosRequest::new(addresses, false)).await?;
+        Ok(())
+    }
+    .await;
+    match result {
+        Ok(()) => Ok(true),
         Err(error @ RpcError::Rpc { .. }) if !error.is_retryable() => {
             tracing::info!(
                 %error,

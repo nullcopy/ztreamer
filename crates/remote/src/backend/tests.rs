@@ -614,13 +614,16 @@ async fn indexed_regtest_serves_mixed_legacy_and_pq_transparent_queries() {
 
     let backend = connect_backend(&mock, network).await;
     assert!(backend.supports_pq_transparent());
+    let after_connect = mock.seen().len();
     for start in [0, 4, 6] {
         assert!(matches!(
             backend.address_transaction_ids(pq, block::Height(start)..=block::Height(6)).await,
             Err(BackendError::Unavailable(_))
         ));
     }
-    assert!(!mock.seen().iter().any(|call| call.body["method"] == "getaddresstxids"));
+    assert!(
+        !mock.seen()[after_connect..].iter().any(|call| call.body["method"] == "getaddresstxids")
+    );
     assert_eq!(
         backend.address_transaction_ids(pq, block::Height(1)..=block::Height(5)).await.unwrap(),
         [txid]
@@ -703,6 +706,7 @@ async fn malformed_pq_utxos_are_rejected_as_unexpected() {
         }]);
         let mock = mock_network(network.clone(), 5, move |method, _| match method {
             "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            "getaddresstxids" => Reply::Result(json!([])),
             "getaddressutxos" => Reply::Result(utxo.clone()),
             _ => Reply::Close,
         })
@@ -718,11 +722,27 @@ async fn mainnet_and_testnet_probe_pq_support() {
     for network in [Network::Mainnet, Network::new_default_testnet()] {
         let mock = mock_network(network.clone(), 5, |method, _| match method {
             "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            "getaddresstxids" | "getaddressutxos" => Reply::Result(json!([])),
             _ => Reply::Close,
         })
         .await;
         let backend = connect_backend(&mock, network.clone()).await;
         assert!(backend.supports_pq_transparent(), "{network}");
+    }
+}
+
+#[tokio::test]
+async fn pq_balance_alone_does_not_establish_history_or_utxo_support() {
+    for missing in ["getaddresstxids", "getaddressutxos"] {
+        let mock = mock_network(Network::Mainnet, 5, move |method, _| match method {
+            "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+            method if method == missing => {
+                Reply::Error { code: RpcCode::METHOD_NOT_FOUND, message: "method not available" }
+            }
+            _ => Reply::Result(json!([])),
+        })
+        .await;
+        assert!(!backend(&mock).await.supports_pq_transparent());
     }
 }
 
@@ -733,6 +753,7 @@ async fn unrecognized_format_0_scheme_returns_unimplemented_without_rpc() {
 
     let mock = mock_network(network.clone(), 5, |method, _| match method {
         "getaddressbalance" => Reply::Result(json!({"balance": 0, "received": 0})),
+        "getaddresstxids" | "getaddressutxos" => Reply::Result(json!([])),
         _ => Reply::Close,
     })
     .await;
