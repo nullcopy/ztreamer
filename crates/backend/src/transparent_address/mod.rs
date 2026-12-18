@@ -39,13 +39,16 @@ impl TransparentAddress {
     /// Parses a legacy transparent address or a ZIP 316 Revision 2 single-PQ-receiver `tu`
     /// Unified Address for `network`.
     ///
-    /// Legacy addresses preserve Zakura's existing `transparent::Address::from_str` behavior.
+    /// Legacy addresses must use the network's transparent prefix (shared by Testnet and Regtest).
     /// PQ lookup strings must be at most 256 characters, carry the served network's canonical
     /// `tu` HRP, pass Bech32m / F4Jumble / 16-byte HRP-padding validation, contain exactly one
     /// data item (a format-0 PQ receiver with any 1-byte scheme and 32-byte commitment), and carry
     /// only valid expiry (`0xE0`/`0xE1`) or SHOULD-understand (`0xC0..=0xDF`) metadata items.
     pub fn parse(address: &str, network: &Network) -> Result<Self, ParseTransparentAddressError> {
         if let Ok(legacy) = address.parse::<transparent::Address>() {
+            if legacy.network_kind() != network.t_addr_kind() {
+                return Err(ParseTransparentAddressError::Invalid);
+            }
             return Ok(Self::Legacy(legacy));
         }
         if let Some((hrp, lock)) = ua::parse_pq_tu_lookup(address, network)? {

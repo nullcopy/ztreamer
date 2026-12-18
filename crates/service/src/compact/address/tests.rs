@@ -812,7 +812,12 @@ async fn invalid_argument_takes_precedence_over_unimplemented_in_both_orders_and
         utxos: Vec::new(),
     });
 
-    for bad in ["not-an-address", pq_test.as_str()] {
+    let legacy_test = transparent::Address::from_script_hash(
+        Network::new_default_testnet().t_addr_kind(),
+        [42; 20],
+    )
+    .to_string();
+    for bad in ["not-an-address", pq_test.as_str(), legacy_test.as_str()] {
         for addresses in
             [vec![pq_str.clone(), bad.to_owned()], vec![bad.to_owned(), pq_str.clone()]]
         {
