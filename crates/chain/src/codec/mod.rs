@@ -162,6 +162,23 @@ impl StoredBlock for RecordTreeMeta {
     }
 }
 
+/// Borrowed view of a stored block record: its envelope header and protobuf payload slice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EncodedBlockRef<'a> {
+    /// Block height, hash, and parent hash from the record envelope.
+    pub header: RecordHeader,
+    /// Raw protobuf `CompactBlock` payload, without a length prefix.
+    pub payload: &'a [u8],
+}
+
+impl<'a> EncodedBlockRef<'a> {
+    /// Decodes the envelope of one stored block record without copying its protobuf payload.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, CodecError> {
+        let (height, hash, previous_hash, payload) = protobuf_envelope(bytes)?;
+        Ok(Self { header: RecordHeader { height, hash, previous_hash }, payload })
+    }
+}
+
 /// Metadata for continuity checks plus a response ready for Prost/Tonic to copy.
 #[derive(Debug)]
 pub struct EncodedBlockRecord {
@@ -639,6 +656,26 @@ impl<'a> RangeDecoder<'a> {
 
     /// The record at `index` of the range, as `T`.
     pub fn record_as<T: StoredBlock>(&self, index: usize) -> Result<T, CodecError> {
+        let record = T::decode(self.record_bytes(index)?)?;
+        self.check_record(
+            index,
+            RecordHeader {
+                height: record.height(),
+                hash: record.hash(),
+                previous_hash: record.previous_hash(),
+            },
+        )?;
+        Ok(record)
+    }
+
+    /// Borrows the encoded record at `index` of the range without copying its protobuf payload.
+    pub fn record_ref(&self, index: usize) -> Result<EncodedBlockRef<'a>, CodecError> {
+        let record = EncodedBlockRef::decode(self.record_bytes(index)?)?;
+        self.check_record(index, record.header)?;
+        Ok(record)
+    }
+
+    fn record_bytes(&self, index: usize) -> Result<&'a [u8], CodecError> {
         if index >= RANGE_SIZE as usize {
             return Err(CodecError::RangeIndex);
         }
@@ -646,15 +683,19 @@ impl<'a> RangeDecoder<'a> {
             self.body.get(self.offset(index)..self.offset(index + 1)).ok_or(CodecError::Length)?;
         let mut envelope = Reader::new(envelope);
         let record_len = envelope.count()?;
-        let record = T::decode(envelope.take(record_len)?)?;
+        let bytes = envelope.take(record_len)?;
         envelope.finish()?;
-        if self.start.checked_add(index as u32) != Some(record.height())
-            || (index == 0 && record.previous_hash() != self.first_previous_hash)
-            || (index + 1 == RANGE_SIZE as usize && record.hash() != self.terminal_hash)
+        Ok(bytes)
+    }
+
+    fn check_record(&self, index: usize, header: RecordHeader) -> Result<(), CodecError> {
+        if self.start.checked_add(index as u32) != Some(header.height)
+            || (index == 0 && header.previous_hash != self.first_previous_hash)
+            || (index + 1 == RANGE_SIZE as usize && header.hash != self.terminal_hash)
         {
             return Err(CodecError::InvalidRange);
         }
-        Ok(record)
+        Ok(())
     }
 
     /// Reads offset table entry `index` (`0..=RANGE_SIZE`).

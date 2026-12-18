@@ -1237,3 +1237,62 @@ fn hundreds_of_threads_read_at_the_same_time() {
     });
     assert_eq!(opened, 300);
 }
+
+#[test]
+fn read_encoded_blocks_borrows_exact_headers_and_payloads_across_boundaries() {
+    use ztreamer_chain::codec::EncodedBlockRecord;
+
+    let dir = tempfile::tempdir().unwrap();
+    let index = open_index(dir.path());
+    let records = ztreamer_chain::test_utils::mixed_records(1_010);
+    populate(&index, &records, Some(999));
+
+    let snapshot = index.latest().unwrap();
+    for (start, end) in [(995, 1_005), (1_005, 995), (0, 0), (1_009, 1_009)] {
+        let mut owned = Vec::new();
+        snapshot
+            .read_blocks::<EncodedBlockRecord>(start, end, |record| {
+                owned.push((
+                    record.height,
+                    record.hash,
+                    record.previous_hash,
+                    record.block.to_bytes(),
+                ));
+                true
+            })
+            .unwrap();
+        let mut borrowed = Vec::new();
+        snapshot
+            .read_encoded_blocks(start, end, |record| {
+                borrowed.push((
+                    record.header.height,
+                    record.header.hash,
+                    record.header.previous_hash,
+                    record.payload.to_vec(),
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(borrowed.len(), owned.len());
+        for ((bh, bhash, bprev, bbytes), (oh, ohash, oprev, obytes)) in
+            borrowed.into_iter().zip(owned)
+        {
+            assert_eq!((bh, bhash, bprev), (oh, ohash, oprev));
+            assert_eq!(bbytes.as_slice(), obytes.as_ref());
+        }
+    }
+
+    // Returning an error from the visitor stops immediately and propagates the error.
+    let mut visited = Vec::new();
+    let error = snapshot
+        .read_encoded_blocks(998, 1_002, |record| {
+            visited.push(record.header.height);
+            if record.header.height == 1_000 {
+                return Err(IndexError::from(CodecError::InvalidRecord));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(error, IndexError::Codec(CodecError::InvalidRecord)));
+    assert_eq!(visited, [998, 999, 1_000]);
+}
