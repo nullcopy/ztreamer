@@ -414,7 +414,7 @@ impl RangeRead {
             start,
             start_tree_sizes,
             last,
-            blob_digest: BlobDigest::hash(&blob),
+            blob_digest: BlobDigest::hash_parallel(&blob),
             blob_len: blob.len() as u64,
         })
     }

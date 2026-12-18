@@ -76,11 +76,11 @@ impl SnapshotWriter {
         Ok(Exported { manifest: path, written })
     }
 
-    /// Checks `blob` against the length and the digest in `entry`. Then it writes `blob` to the
-    /// range file of `entry`.
+    /// Checks `blob` against the length and the digest in `entry` using
+    /// [`ManifestEntry::check_blob_parallel`]. Then it writes `blob` to the range file of `entry`.
     pub fn put_range(&self, entry: &ManifestEntry, blob: &[u8]) -> Result<(), SnapshotWriteError> {
         entry
-            .check_blob(blob)
+            .check_blob_parallel(blob)
             .map_err(|mismatch| SnapshotWriteError::BlobMismatch(entry.start_height, mismatch))?;
         Ok(self.put(RangePath::from(entry).to_path(), blob)?)
     }
